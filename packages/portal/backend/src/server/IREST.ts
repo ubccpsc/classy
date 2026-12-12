@@ -2,6 +2,18 @@
 
 import type { FastifyInstance, FastifyRequest } from "fastify";
 
+declare module "fastify" {
+	interface FastifyRequest {
+		/**
+		 * The unparsed request body, stashed by the JSON content type parser in BackendServer.
+		 *
+		 * GitHub signs the exact bytes it sends, so the webhook signature check needs the original
+		 * string; and so does AutoTest, which checks the same signature when the portal forwards it.
+		 */
+		rawBody?: string;
+	}
+}
+
 /**
  * The request type Classy route handlers take.
  *

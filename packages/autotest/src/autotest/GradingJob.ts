@@ -9,6 +9,7 @@ import * as crypto from "crypto";
 import * as Docker from "dockerode";
 import * as fs from "fs-extra";
 import { promisify } from "util";
+import { GitHubUrls } from "../github/GitHubUrls";
 
 // exec is callback-only; this is the await-able form of it
 const execAsync = promisify(exec);
@@ -21,17 +22,32 @@ export class GradingJob {
 	/** id, plus the ref when there is one; the on-disk run directory. See the constructor. */
 	public readonly dirName: string;
 
+	/**
+	 * What a commit SHA or a deliverable id must look like to be used as part
+	 * of a directory name.
+	 *
+	 * NOTE: deliberately looser than "40 hex characters". But values become a path
+	 * under runs/ and are passed to a shell command in prepare(). Cannot contain
+	 * separators, no whitespace, no shell metacharacters, and not a leading dot or dash.
+	 */
+	private static readonly SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+
+	private static requireSafeSegment(value: unknown, what: string): void {
+		if (typeof value !== "string" || GradingJob.SAFE_SEGMENT.test(value) === false) {
+			throw new Error("GradingJob::<init> - invalid " + what + ": " + JSON.stringify(String(value).substring(0, 80)));
+		}
+	}
+
 	public constructor(containerInput: ContainerInput) {
 		this.input = containerInput;
+		GradingJob.requireSafeSegment(this.input?.target?.commitSHA, "commit SHA");
+		// NOTE: an absent deliverable id is tolerated.
+		// If one is present it has to be a plain identifier.
+		if (typeof this.input.target.delivId !== "undefined" && this.input.target.delivId !== null) {
+			GradingJob.requireSafeSegment(this.input.target.delivId, "deliverable id");
+		}
 		this.id = this.input.target.commitSHA + "-" + this.input.target.delivId;
-		// NOTE: the run directory is keyed on the ref as well as the id, but the id is NOT.
-		// The queue admits one job per (commit, deliv, ref) -- see Queue.indexOf and
-		// AutoTest.isCommitExecuting, both of which include ref -- so the same SHA pushed to two
-		// refs yields two concurrent jobs. They used to share one directory and cross-delete each
-		// other's report.json (emptyDir here, removeSync of /assn in run()), which surfaces as a
-		// student getting another job's score or a spurious "make a new commit". The id is left
-		// alone deliberately: it is the container's EXEC_ID and the record's graderTaskId, and
-		// graders may parse it.
+
 		this.dirName = this.id + GradingJob.refSuffix(this.input.target.ref);
 		this.path = Config.getInstance().getProp(ConfigKey.persistDir) + "/runs/" + this.dirName;
 
@@ -90,6 +106,11 @@ export class GradingJob {
 	public async prepare(): Promise<void> {
 		try {
 			Log.trace("GradingJob::prepare() - start: " + this.id);
+
+			// NOTE: confirmed before anything touches the disk or the network.
+			if (GitHubUrls.isCloneUrl(this.input.target.cloneURL) === false) {
+				throw new Error("clone URL is not on the configured GitHub host: " + String(this.input.target.cloneURL).substring(0, 120));
+			}
 
 			await fs.emptyDir(this.path);
 			await Promise.all([fs.mkdirp(this.path + "/staff"), fs.mkdirp(this.path + "/student"), fs.mkdirp(this.path + "/admin")]);

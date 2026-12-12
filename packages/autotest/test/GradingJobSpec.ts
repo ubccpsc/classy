@@ -1,4 +1,5 @@
 import { GradingJob } from "@autotest/autotest/GradingJob";
+import Config, { ConfigKey } from "@common/Config";
 import { ContainerInput, ContainerState, GradeReport } from "@common/types/ContainerTypes";
 import { expect } from "chai";
 import * as Docker from "dockerode";
@@ -52,6 +53,96 @@ describe("GradingJob", function () {
 				expect(GradingJob.clampMaxExecTime(bad), "input: " + String(bad)).to.equal(GradingJob.DEFAULT_MAX_EXEC_TIME);
 			}
 		});
+	});
+
+	/**
+	 * The SHA and deliverable id become a directory name and reach a shell command, and the clone
+	 * URL has the bot token added to it. All three arrive from outside (a webhook, or a record
+	 * built from one), so the job checks them itself rather than relying on whoever built it.
+	 */
+	describe("#untrustedInput", function () {
+		function inputWith(change: (input: ContainerInput) => void): ContainerInput {
+			const input = JSON.parse(JSON.stringify(TestData.inputRecordA)) as ContainerInput;
+			change(input);
+			return input;
+		}
+
+		it("Should refuse a commit SHA that is not a plain identifier.", function () {
+			for (const sha of [
+				"../../../../tmp/x",
+				"abc/def",
+				"abc; touch x",
+				"abc$(id)",
+				"abc def",
+				"-rf",
+				".",
+				"..",
+				"",
+				null,
+				undefined,
+				42,
+			]) {
+				expect(() => new GradingJob(inputWith((i) => ((i.target as any).commitSHA = sha))), "sha: " + String(sha)).to.throw(/commit SHA/);
+			}
+		});
+
+		it("Should refuse a deliverable id that is not a plain identifier.", function () {
+			for (const delivId of ["../d1", "d1/x", "d1; touch x", "d 1", "", ".", "..", "-d1", 7, {}]) {
+				expect(() => new GradingJob(inputWith((i) => ((i.target as any).delivId = delivId))), "delivId: " + String(delivId)).to.throw(
+					/deliverable id/
+				);
+			}
+		});
+
+		it("Should tolerate a target with no deliverable id at all.", function () {
+			// some stored and test-built targets have none; the id has always ended "-undefined" for
+			// those, which is a safe path segment, and refusing them would stop those jobs running
+			for (const absent of [undefined, null] as any[]) {
+				const job = new GradingJob(inputWith((i) => ((i.target as any).delivId = absent)));
+				expect(job.dirName).to.not.contain("/");
+			}
+		});
+
+		it("Should accept the identifiers real jobs carry.", function () {
+			for (const sha of ["bbe3980fff47b7d6a921e9f89c6727bea639589c", "abc", "runspec1765500000000123"]) {
+				for (const delivId of ["d1", "Lab07", "la13-16", "project_v2.1"]) {
+					const job = new GradingJob(
+						inputWith((i) => {
+							i.target.commitSHA = sha;
+							i.target.delivId = delivId;
+						})
+					);
+					expect(job.id).to.equal(sha + "-" + delivId);
+				}
+			}
+		});
+
+		it("Should refuse to clone from anywhere but the configured GitHub host.", async function () {
+			// prepare() adds the bot token to the clone URL, so the host must be ours
+			const host: string = Config.getInstance().getProp(ConfigKey.githubHost);
+			const elsewhere = [
+				"https://elsewhere.invalid/someorg/d1_project9999.git",
+				host + ".elsewhere.invalid/someorg/d1_project9999.git",
+				host.replace("https://", "https://elsewhere.invalid@") + "/someorg/d1_project9999.git",
+				host.replace("https://", "http://") + "/someorg/d1_project9999.git",
+				"git@elsewhere.invalid:someorg/d1_project9999.git",
+			];
+			for (const cloneURL of elsewhere) {
+				const job = new GradingJob(
+					inputWith((i) => {
+						i.target.cloneURL = cloneURL;
+						i.target.commitSHA = "cloneguard" + Date.now() + Math.floor(Math.random() * 100000);
+					})
+				);
+				let msg: string = null;
+				try {
+					await job.prepare();
+				} catch (err) {
+					msg = err.message;
+				}
+				expect(msg, cloneURL).to.match(/configured GitHub host/);
+			}
+		}).timeout(60000);
 	});
 
 	describe("#runDirectory", function () {

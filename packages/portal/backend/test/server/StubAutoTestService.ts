@@ -20,7 +20,7 @@ export class StubAutoTestService {
 	/**
 	 * Every request the routes forwarded, in order. Assertions about *what* was proxied go here.
 	 */
-	public readonly requests: Array<{ method: string; url: string; body: string }> = [];
+	public readonly requests: Array<{ method: string; url: string; body: string; headers: http.IncomingHttpHeaders }> = [];
 
 	/**
 	 * How many `GET /status` health checks have arrived.
@@ -68,7 +68,7 @@ export class StubAutoTestService {
 					return;
 				}
 
-				this.requests.push({ method: req.method, url: req.url, body: raw });
+				this.requests.push({ method: req.method, url: req.url, body: raw, headers: req.headers });
 				Log.test("StubAutoTestService - " + req.method + " " + req.url + " -> " + this.status);
 				if (this.stream !== null) {
 					res.writeHead(this.status, { "Content-Type": "application/octet-stream" });
@@ -114,7 +114,7 @@ export class StubAutoTestService {
 	/**
 	 * The single request made since the last reset; fails loudly if there was not exactly one.
 	 */
-	public onlyRequest(): { method: string; url: string; body: string } {
+	public onlyRequest(): { method: string; url: string; body: string; headers: http.IncomingHttpHeaders } {
 		if (this.requests.length !== 1) {
 			throw new Error("StubAutoTestService: expected exactly one request, saw " + this.requests.length);
 		}

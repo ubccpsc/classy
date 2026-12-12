@@ -24,6 +24,7 @@ import {
 	Payload,
 } from "@common/types/PortalTypes";
 import Util from "@common/Util";
+import { WebhookSignature } from "@common/WebhookSignature";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import fetch, { RequestInit } from "node-fetch";
 import { RouteUtil } from "./RouteUtil";
@@ -389,16 +390,41 @@ export class AutoTestRoutes implements IREST {
 	}
 
 	/**
-	 * This route forwards GitHub webhooks from the public-facing backend
-	 * to the AutoTest endpoint (which is internal and protected).
+	 * The headers of a webhook delivery that are passed on to AutoTest: the body's type, the kind
+	 * of event, and the signatures AutoTest verifies for itself. Nothing else on the inbound
+	 * request (cookies, tokens, forwarding headers, the Host) reaches the internal network.
+	 */
+	private static readonly WEBHOOK_HEADERS = ["content-type", "x-github-event", "x-hub-signature", "x-hub-signature-256"];
+
+	/**
+	 * Receives GitHub webhooks on the public-facing backend and hands them to AutoTest, which is
+	 * internal.
+	 *
+	 * NOTE: this address is public, so the delivery's signature is checked here, before anything
+	 * is forwarded; an unsigned or wrongly signed request gets a 401 and goes no further. It used
+	 * to forward whatever arrived and leave the decision to AutoTest, which computed the signature
+	 * and then accepted the delivery either way.
 	 *
 	 * @param req
 	 * @param res
-	 * @param next
 	 */
 	public static async githubWebhook(req: ClassyRequest, res: FastifyReply): Promise<void> {
 		Log.info("AutoTestRoutes::githubWebhook(..) - start");
 		const start = Date.now();
+
+		const signature = WebhookSignature.verify(req.rawBody, req.headers, Config.getInstance().getProp(ConfigKey.autotestSecret));
+		if (signature.verified !== true) {
+			// info, not error: the address is public and will be probed. The delivery id is what
+			// GitHub lists under a hook's Recent Deliveries, for telling a probe from a hook whose
+			// secret is out of date.
+			const delivery = String(req.headers["x-github-delivery"] ?? "none")
+				.replace(/[^A-Za-z0-9-]/g, "")
+				.substring(0, 64);
+			Log.info("AutoTestRoutes::githubWebhook(..) - refused; signature not verified; delivery: " + delivery + "; " + signature.detail);
+			const payload: Payload = { failure: { message: "Invalid webhook signature.", shouldLogout: false } };
+			res.code(401).send(payload);
+			return;
+		}
 
 		try {
 			const succ = await AutoTestRoutes.handleWebhook(req);
@@ -423,8 +449,12 @@ export class AutoTestRoutes implements IREST {
 	}
 
 	/**
-	 * Forwards Webhook to AutoTest if it is from a valid host. Returns the processed body
-	 * to GitHub, so we can debug the contents in the GitHub webhook view, if needed.
+	 * Forwards a verified webhook to AutoTest. Returns the outcome to GitHub, so it can be seen
+	 * in the GitHub webhook view, if needed.
+	 *
+	 * NOTE: the body is forwarded exactly as it was received (req.rawBody), not re-serialised from
+	 * the parsed object. AutoTest verifies the same signature, and a signature is over bytes:
+	 * JSON.stringify(JSON.parse(body)) is usually, but not always, the same bytes.
 	 *
 	 * @param req
 	 * @returns {Promise<{}>}
@@ -433,14 +463,21 @@ export class AutoTestRoutes implements IREST {
 		Log.trace("AutoTestRoutes::handleWebhook(..) - start");
 		const start = Date.now();
 
-		const headers = JSON.stringify(req.headers);
+		const headers: { [name: string]: string } = {};
+		for (const name of AutoTestRoutes.WEBHOOK_HEADERS) {
+			const value = req.headers[name];
+			if (typeof value === "string") {
+				headers[name] = value;
+			}
+		}
+
 		const config = Config.getInstance();
 		const atHost = config.getProp(ConfigKey.autotestUrl);
 		const url = atHost + ":" + config.getProp(ConfigKey.autotestPort) + "/githubWebhook";
 		const options: RequestInit = {
 			method: "POST",
-			headers: JSON.parse(headers), // use GitHub headers
-			body: JSON.stringify(req.body),
+			headers: headers,
+			body: req.rawBody,
 		};
 		const res = await fetch(url, options);
 		/* istanbul ignore next: braces needed for ignore (not reachable except when deployed) */
@@ -450,8 +487,9 @@ export class AutoTestRoutes implements IREST {
 				Log.trace("AutoTestRoutes::handleWebhook(..) - done; took: " + Util.took(start));
 				return res.ok;
 			} else {
-				const err = await res.json();
-				const msg = "AutoTestRoutes::handleWebhook(..) - ERROR: " + JSON.stringify(err);
+				// AutoTest answers a rejected delivery with plain text, not JSON
+				const err = await res.text();
+				const msg = "AutoTestRoutes::handleWebhook(..) - ERROR: " + err.substring(0, 500);
 				throw new Error(msg);
 			}
 		}

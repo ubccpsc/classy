@@ -2,7 +2,7 @@ import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
 import { CommitTarget } from "@common/types/ContainerTypes";
 import Util from "@common/Util";
-import * as crypto from "crypto";
+import { WebhookSignature } from "@common/WebhookSignature";
 import Docker from "dockerode";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import * as fs from "fs";
@@ -27,28 +27,9 @@ declare module "fastify" {
 	}
 }
 
-/**
- * Outcome of the webhook signature check.
- */
-export interface WebhookSignatureResult {
-	verified: boolean;
-	detail: string;
-}
-
 export default class AutoTestRouteHandler {
 	public static docker: Docker = null;
 	public static autoTest: AutoTest = null;
-
-	/**
-	 * Whether a webhook whose signature does not verify should be rejected.
-	 *
-	 * NOTE: false on purpose. verifyWebhookSignature() below is computed and logged for every
-	 * delivery, but the result is _not_ enforced yet: if the check is wrong, enforcing it stops
-	 * all grading silently.
-	 *
-	 * Once deployed, make sure the signature check lines are right before removing this guard.
-	 */
-	private static readonly ENFORCE_WEBHOOK_SIGNATURE: boolean = false;
 
 	public static getDocker(): Docker {
 		if (AutoTestRouteHandler.docker === null) {
@@ -119,116 +100,41 @@ export default class AutoTestRouteHandler {
 			return reply.code(400).send("Failed to process commit: " + msg);
 		};
 
-		const signature = AutoTestRouteHandler.verifyWebhookSignature(request);
-		if (signature.verified === true) {
-			Log.info("AutoTestRouteHandler::postGithubHook(..) - signature check; verified: true; " + signature.detail);
-		} else {
-			// warn rather than error
+		// A delivery is acted on only if GitHub signed it. This used to be computed, logged, and
+		// then ignored (an ENFORCE flag that defaulted to false), which left every event below --
+		// including the ones that clone a repository or post a comment with the bot token -- open
+		// to anyone who could reach the portal's public webhook address. The portal verifies the
+		// same signature before forwarding; this is AutoTest checking for itself.
+		const signature = WebhookSignature.verify(request.rawBody, request.headers, Config.getInstance().getProp(ConfigKey.autotestSecret));
+		if (signature.verified !== true) {
 			Log.warn("AutoTestRouteHandler::postGithubHook(..) - signature check; verified: false; " + signature.detail);
+			return handleError("Invalid payload signature.");
+		}
+		Log.info("AutoTestRouteHandler::postGithubHook(..) - signature check; verified: true; " + signature.detail);
+
+		if (githubEvent === "ping") {
+			// github test packet; use to let the webhooks know we are listening
+			Log.info("AutoTestRouteHandler::postGithubHook() - <200> pong.");
+			return reply.code(200).send("pong");
 		}
 
-		// TODO: once validated that the signatures are right in prod, remove the ENFORCE back channel
-		const secretVerified = signature.verified === true || AutoTestRouteHandler.ENFORCE_WEBHOOK_SIGNATURE === false;
-
-		if (secretVerified === true) {
-			if (githubEvent === "ping") {
-				// github test packet; use to let the webhooks know we are listening
-				Log.info("AutoTestRouteHandler::postGithubHook() - <200> pong.");
-				return reply.code(200).send("pong");
-			}
-
-			// NOTE: awaited rather than left as a floating .then(). Fastify considers the request
-			// finished when the handler resolves, so returning before the webhook completes would
-			// close the response out from under it.
-			Log.trace("AutoTestRouteHandler::postGithubHook() - starting handle");
-			try {
-				const commitEvent = await AutoTestRouteHandler.handleWebhook(githubEvent, body);
-				Log.trace("AutoTestRouteHandler::postGithubHook(..) - done handling event: " + githubEvent);
-				if (commitEvent !== null) {
-					Log.info("AutoTestRouteHandler::postGithubHook() - handle done; took: " + Util.took(start));
-					return reply.code(200).send(commitEvent); // report back our interpretation of the hook
-				}
-				Log.info("AutoTestRouteHandler::postGithubHook() - handle done (branch deleted); took: " + Util.took(start));
-				return reply.code(204).send(); // 204 carries no body
-			} catch (err) {
-				Log.error("AutoTestRouteHandler::postGithubHook() - ERROR: " + err);
-				return handleError(err.message ?? String(err));
-			}
-		}
-
-		return handleError("Invalid payload signature.");
-	}
-
-	/**
-	 * Verifies the HMAC signature GitHub attaches to each webhook delivery.
-	 *
-	 * GitHub signs the exact bytes it sent, so this hashes the untouched payload.
-	 *
-	 * https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries
-	 *
-	 * @param request the inbound webhook request
-	 * @returns {WebhookSignatureResult} whether it verified, and why not if it did not
-	 */
-	private static verifyWebhookSignature(request: FastifyRequest): WebhookSignatureResult {
-		// GitHub sends both; sha256 is current, sha1 is the legacy header older GHE still uses
-		const sha256Header = request.headers["x-hub-signature-256"] as string;
-		const sha1Header = request.headers["x-hub-signature"] as string;
-		const headersSeen = "sha256Header: " + (typeof sha256Header === "string") + "; sha1Header: " + (typeof sha1Header === "string");
-
-		const algorithm = typeof sha256Header === "string" ? "sha256" : "sha1";
-		const provided = typeof sha256Header === "string" ? sha256Header : sha1Header;
-		const rawBody = request.rawBody;
-
-		if (typeof provided !== "string" || provided.length === 0) {
-			return { verified: false, detail: "no signature header present; " + headersSeen };
-		}
-
-		if (typeof rawBody !== "string" || rawBody.length === 0) {
-			// the content type parser did not run, or ran on a body it could not retain
-			return { verified: false, detail: "raw body unavailable; " + headersSeen };
-		}
-
+		// NOTE: awaited rather than left as a floating .then(). Fastify considers the request
+		// finished when the handler resolves, so returning before the webhook completes would
+		// close the response out from under it.
+		Log.trace("AutoTestRouteHandler::postGithubHook() - starting handle");
 		try {
-			const atSecret = Config.getInstance().getProp(ConfigKey.autotestSecret);
-			if (typeof atSecret !== "string" || atSecret.length === 0) {
-				return { verified: false, detail: "autotestSecret is not configured; " + headersSeen };
+			const commitEvent = await AutoTestRouteHandler.handleWebhook(githubEvent, body);
+			Log.trace("AutoTestRouteHandler::postGithubHook(..) - done handling event: " + githubEvent);
+			if (commitEvent !== null) {
+				Log.info("AutoTestRouteHandler::postGithubHook() - handle done; took: " + Util.took(start));
+				return reply.code(200).send(commitEvent); // report back our interpretation of the hook
 			}
-
-			const key = crypto.createHash("sha256").update(atSecret, "utf8").digest("hex");
-			const keyFingerprint = key.substring(0, 8);
-
-			const computed = algorithm + "=" + crypto.createHmac(algorithm, key).update(rawBody, "utf8").digest("hex");
-			const providedBuffer = Buffer.from(provided, "utf8");
-			const computedBuffer = Buffer.from(computed, "utf8");
-			const verified = providedBuffer.length === computedBuffer.length && crypto.timingSafeEqual(providedBuffer, computedBuffer) === true;
-
-			const detail =
-				"algorithm: " +
-				algorithm +
-				"; rawBodyLen: " +
-				rawBody.length +
-				"; keyFingerprint: " +
-				keyFingerprint +
-				"; provided: " +
-				AutoTestRouteHandler.signaturePrefix(provided) +
-				"; computed: " +
-				AutoTestRouteHandler.signaturePrefix(computed);
-
-			return { verified: verified, detail: detail };
+			Log.info("AutoTestRouteHandler::postGithubHook() - handle done (branch deleted); took: " + Util.took(start));
+			return reply.code(204).send(); // 204 carries no body
 		} catch (err) {
-			return { verified: false, detail: "ERROR computing HMAC: " + err.message };
+			Log.error("AutoTestRouteHandler::postGithubHook() - ERROR: " + err);
+			return handleError(err.message ?? String(err));
 		}
-	}
-
-	/**
-	 * Signatures are logged as a short prefix. That is enough to tell "stably different" from
-	 * "different every time" when diagnosing a mismatch, without writing a full MAC to the log.
-	 *
-	 * @param signature the full `algorithm=hex` signature
-	 * @returns {string} the algorithm and the first few digest characters
-	 */
-	private static signaturePrefix(signature: string): string {
-		return signature.substring(0, signature.indexOf("=") + 11) + "...";
 	}
 
 	/**

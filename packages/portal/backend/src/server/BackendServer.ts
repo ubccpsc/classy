@@ -142,7 +142,10 @@ export default class BackendServer {
 			// Fastify will not allow a body to be empty {}.
 			// This overrides that behaviour, since the UI relies on this a lot. Updating
 			// the UI and removing this is left as a future (probably not worth it) task.
-			this.rest.addContentTypeParser("application/json", { parseAs: "string" }, (_req: any, body: string, done: any) => {
+			this.rest.addContentTypeParser("application/json", { parseAs: "string" }, (req: any, body: string, done: any) => {
+				// kept for the GitHub webhook route: GitHub signs the bytes it sent, and those cannot be
+				// recovered from the parsed object (see AutoTestRoutes.githubWebhook)
+				req.rawBody = body;
 				if (typeof body !== "string" || body.trim() === "") {
 					done(null, {});
 					return;

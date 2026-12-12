@@ -1,13 +1,12 @@
 import { expect } from "chai";
 import "mocha";
-import AutoTestRouteHandler from "@autotest/server/AutoTestRouteHandler";
 import AutoTestServer from "@autotest/server/AutoTestServer";
 import { DatabaseController } from "@backend/controllers/DatabaseController";
 
 import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
 import { TestHarness } from "@common/TestHarness";
-import * as crypto from "crypto";
+import { WebhookSignature } from "@common/WebhookSignature";
 import type * as http from "http";
 import request from "supertest";
 
@@ -79,14 +78,28 @@ describe("AutoTest AutoTestServer", function () {
 		expect(Object.keys(res.body).length, "status payload was empty").to.be.greaterThan(0);
 	});
 
-	it("Should answer a GitHub ping webhook with pong.", async function () {
+	/**
+	 * Signs a payload the way GitHub does. WebhookSignature.sign is itself pinned against a
+	 * hand-computed HMAC in the portal's WebhookSignatureSpec.
+	 */
+	function sign(rawBody: string): string {
+		return WebhookSignature.sign(rawBody, Config.getInstance().getProp(ConfigKey.autotestSecret));
+	}
+
+	function deliver(event: string, rawBody: string, signature?: string) {
+		const req = request(app).post("/githubWebhook").set("X-GitHub-Event", event).set("Content-Type", "application/json");
+		if (typeof signature === "string") {
+			req.set("X-Hub-Signature-256", signature);
+		}
+		return req.send(rawBody);
+	}
+
+	it("Should answer a signed GitHub ping webhook with pong.", async function () {
 		// this is the handshake GitHub performs when a webhook is added; if it stops working the
-		// hook is marked as failing on every repo, which is silent from the server side
-		const res = await request(app)
-			.post("/githubWebhook")
-			.set("X-GitHub-Event", "ping")
-			.set("Content-Type", "application/json")
-			.send({ zen: "test ping" });
+		// hook is marked as failing on every repo, which is silent from the server side. GitHub
+		// signs pings like any other delivery.
+		const rawBody = JSON.stringify({ zen: "test ping" });
+		const res = await deliver("ping", rawBody, sign(rawBody));
 		Log.test("/githubWebhook ping -> " + res.status + "; text: " + res.text);
 
 		expect(res.status).to.equal(200);
@@ -94,64 +107,66 @@ describe("AutoTest AutoTestServer", function () {
 	});
 
 	/**
-	 * These two exercise the webhook signature check end-to-end, including the raw-body capture
-	 * in AutoTestServer's content type parser.
+	 * The webhook signature check, end-to-end, including the raw-body capture in AutoTestServer's
+	 * content type parser.
+	 *
+	 * NOTE: nothing here switches enforcement on. It used to be off by default, with these tests
+	 * turning it on for themselves, so they passed while production accepted anything. What is
+	 * being tested is what the server does as shipped.
 	 */
 	describe("GitHub webhook signature verification", function () {
-		/**
-		 * Signs a payload the way GitHub does: HMAC over the exact bytes sent.
-		 */
-		function sign(rawBody: string): string {
-			const atSecret = Config.getInstance().getProp(ConfigKey.autotestSecret);
-			const key = crypto.createHash("sha256").update(atSecret, "utf8").digest("hex");
-			return "sha256=" + crypto.createHmac("sha256", key).update(rawBody, "utf8").digest("hex");
-		}
-
-		beforeEach(function () {
-			// readonly is compile-time only; this is settable at runtime
-			(AutoTestRouteHandler as any).ENFORCE_WEBHOOK_SIGNATURE = true;
-		});
-
-		afterEach(function () {
-			(AutoTestRouteHandler as any).ENFORCE_WEBHOOK_SIGNATURE = false;
-		});
-
 		it("Should accept a correctly signed payload.", async function () {
 			const rawBody = JSON.stringify({ zen: "signed ping" });
 
-			const res = await request(app)
-				.post("/githubWebhook")
-				.set("X-GitHub-Event", "ping")
-				.set("Content-Type", "application/json")
-				.set("X-Hub-Signature-256", sign(rawBody))
-				.send(rawBody);
+			const res = await deliver("ping", rawBody, sign(rawBody));
 			Log.test("signed webhook -> " + res.status + "; text: " + res.text);
 
 			expect(res.status).to.equal(200);
 			expect(res.text).to.contain("pong");
 		});
 
-		it("Should reject an unsigned or incorrectly signed payload when enforcing.", async function () {
+		it("Should act on a correctly signed event that is not a ping.", async function () {
+			// an issue comment that does not mention the bot: parsed, and deliberately ignored
+			const rawBody = JSON.stringify({ action: "created", comment: { body: "looks good to me" }, issue: { number: 1 } });
+
+			const res = await deliver("issue_comment", rawBody, sign(rawBody));
+			Log.test("signed issue_comment -> " + res.status);
+
+			expect(res.status).to.equal(200);
+		});
+
+		it("Should reject an unsigned or incorrectly signed ping.", async function () {
 			const rawBody = JSON.stringify({ zen: "unsigned ping" });
 
-			let res = await request(app)
-				.post("/githubWebhook")
-				.set("X-GitHub-Event", "ping")
-				.set("Content-Type", "application/json")
-				.send(rawBody);
+			let res = await deliver("ping", rawBody);
 			Log.test("unsigned webhook -> " + res.status + "; text: " + res.text);
 			expect(res.status).to.equal(400);
+			expect(res.text).to.contain("Invalid payload signature");
 
 			// a well-formed signature over _different_ bytes must not verify either
-			res = await request(app)
-				.post("/githubWebhook")
-				.set("X-GitHub-Event", "ping")
-				.set("Content-Type", "application/json")
-				.set("X-Hub-Signature-256", sign(JSON.stringify({ zen: "some other payload" })))
-				.send(rawBody);
+			res = await deliver("ping", rawBody, sign(JSON.stringify({ zen: "some other payload" })));
 			Log.test("wrongly signed webhook -> " + res.status + "; text: " + res.text);
 			expect(res.status).to.equal(400);
 			expect(res.text).to.contain("Invalid payload signature");
+		});
+
+		it("Should reject unsigned push, commit comment and issue comment events without acting on them.", async function () {
+			// These are the events that make AutoTest do something: clone, grade, comment. An unsigned
+			// one must be turned away at the door, before any of its contents are read.
+			const sha = "bbe3980fff47b7d6a921e9f89c6727bea639589c";
+			const repository = { name: "d1_project9999", full_name: "someorg/d1_project9999" };
+			const events: { [event: string]: any } = {
+				push: { ref: "refs/heads/main", repository: repository, pusher: { name: "someone" }, commits: [{ id: sha, url: "x" }] },
+				commit_comment: { comment: { commit_id: sha, body: "@bot #d1", user: { login: "someone" }, html_url: "x#c1" }, repository },
+				issue_comment: { action: "created", comment: { body: "hello" }, issue: { number: 1 } },
+			};
+
+			for (const event of Object.keys(events)) {
+				const res = await deliver(event, JSON.stringify(events[event]));
+				Log.test("unsigned " + event + " -> " + res.status + "; text: " + res.text);
+				expect(res.status, event).to.equal(400);
+				expect(res.text, event).to.contain("Invalid payload signature");
+			}
 		});
 	});
 

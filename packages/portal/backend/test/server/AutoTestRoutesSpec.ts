@@ -10,6 +10,7 @@ import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
 import { TestHarness } from "@common/TestHarness";
 import { AutoTestAuthPayload, AutoTestConfigPayload, AutoTestGradeTransport, ClassyConfigurationPayload } from "@common/types/PortalTypes";
+import { WebhookSignature } from "@common/WebhookSignature";
 import type * as http from "http";
 import request from "supertest";
 
@@ -326,25 +327,107 @@ describe("AutoTest Routes", function () {
 			expect(stub.requests).to.have.lengthOf(1);
 		});
 
-		it("Should hand a GitHub webhook to AutoTest.", async function () {
-			// the portal is the address GitHub posts to; forwarding is all this route does
-			stub.body = { queued: true };
-			const payload = { action: "opened", repository: { name: "d0_team1" } };
+		/**
+		 * Signs a payload the way GitHub does. WebhookSignature.sign is itself pinned against a
+		 * hand-computed HMAC in WebhookSignatureSpec.
+		 */
+		function sign(rawBody: string, algorithm: "sha256" | "sha1" = "sha256"): string {
+			return WebhookSignature.sign(rawBody, Config.getInstance().getProp(ConfigKey.autotestSecret), algorithm);
+		}
 
-			const response = await request(app).post("/portal/githubWebhook").send(payload);
-			Log.test("webhook -> " + response.status + "; body: " + JSON.stringify(response.body));
+		function deliver(rawBody: string, headers: { [name: string]: string } = {}) {
+			return request(app)
+				.post("/portal/githubWebhook")
+				.set("Content-Type", "application/json")
+				.set("X-GitHub-Event", "push")
+				.set(headers)
+				.send(rawBody);
+		}
+
+		it("Should hand a signed GitHub webhook to AutoTest, byte for byte.", async function () {
+			// The portal is the address GitHub posts to. GitHub signs the bytes it sent, so they must
+			// reach AutoTest untouched: this body is deliberately NOT what JSON.stringify would
+			// produce (spacing, key order, an escaped character), which is the case that re-serialising
+			// the parsed body silently broke.
+			stub.body = { queued: true };
+			const rawBody = '{ "repository": {"name": "d0_team1"},  "action":"opened", "note": "caf\\u00e9" }';
+			expect(rawBody, "setup: the body must differ from its re-serialised form").to.not.equal(JSON.stringify(JSON.parse(rawBody)));
+
+			const signature = sign(rawBody);
+			const response = await deliver(rawBody, { "X-Hub-Signature-256": signature });
+			Log.test("signed webhook -> " + response.status + "; body: " + JSON.stringify(response.body));
 
 			expect(response.status).to.equal(200);
 			const forwarded = stub.onlyRequest();
 			expect(forwarded.method).to.equal("POST");
-			expect(JSON.parse(forwarded.body), "the payload must arrive unchanged").to.deep.equal(payload);
+			expect(forwarded.url).to.equal("/githubWebhook");
+			expect(forwarded.body, "the payload must arrive unchanged").to.equal(rawBody);
+			expect(forwarded.headers["x-hub-signature-256"], "AutoTest verifies too, so it needs the signature").to.equal(signature);
+			expect(forwarded.headers["x-github-event"]).to.equal("push");
 		});
 
-		it("Should report a webhook AutoTest would not accept.", async function () {
+		it("Should accept the legacy sha1 signature header.", async function () {
+			// older GitHub Enterprise releases only send X-Hub-Signature
+			const rawBody = JSON.stringify({ action: "opened" });
+			const response = await deliver(rawBody, { "X-Hub-Signature": sign(rawBody, "sha1") });
+
+			expect(response.status).to.equal(200);
+			expect(stub.requests).to.have.lengthOf(1);
+		});
+
+		it("Should refuse an unsigned webhook and forward nothing.", async function () {
+			// anyone on the internet can post to this address; only GitHub can sign
+			const response = await deliver(JSON.stringify({ action: "opened", repository: { name: "d0_team1" } }));
+			Log.test("unsigned webhook -> " + response.status + "; body: " + JSON.stringify(response.body));
+
+			expect(response.status).to.equal(401);
+			expect(stub.requests, "an unsigned delivery must never reach AutoTest").to.have.lengthOf(0);
+		});
+
+		it("Should refuse a webhook whose signature does not match its body.", async function () {
+			const rawBody = JSON.stringify({ action: "opened", repository: { name: "d0_team1" } });
+
+			// a real signature, for different bytes
+			let response = await deliver(rawBody, { "X-Hub-Signature-256": sign(rawBody + " ") });
+			expect(response.status).to.equal(401);
+
+			// well-formed but wrong, malformed, and empty
+			for (const bad of ["sha256=" + "0".repeat(64), "sha256=nothex", "md5=abc", "sha256="]) {
+				response = await deliver(rawBody, { "X-Hub-Signature-256": bad });
+				expect(response.status, "signature: " + bad).to.equal(401);
+			}
+
+			// the AutoTest secret itself is not a signature, as a header or as a token
+			response = await deliver(rawBody, { token: Config.getInstance().getProp(ConfigKey.autotestSecret) });
+			expect(response.status).to.equal(401);
+
+			expect(stub.requests, "nothing may be forwarded").to.have.lengthOf(0);
+		});
+
+		it("Should not pass the caller's own headers on to AutoTest.", async function () {
+			// only what AutoTest needs to interpret and verify the delivery is forwarded; a cookie or a
+			// token header on the inbound request has no business on the internal network
+			const rawBody = JSON.stringify({ action: "opened" });
+			const response = await deliver(rawBody, {
+				"X-Hub-Signature-256": sign(rawBody),
+				Cookie: "token=abc__someone",
+				token: "someones-token",
+				user: "someone",
+			});
+
+			expect(response.status).to.equal(200);
+			const forwarded = stub.onlyRequest();
+			expect(forwarded.headers.cookie).to.be.undefined;
+			expect(forwarded.headers.token).to.be.undefined;
+			expect(forwarded.headers.user).to.be.undefined;
+		});
+
+		it("Should report a signed webhook AutoTest would not accept.", async function () {
 			stub.status = 400;
 			stub.body = { message: "nope" };
+			const rawBody = JSON.stringify({ action: "opened" });
 
-			const response = await request(app).post("/portal/githubWebhook").send({ action: "opened" });
+			const response = await deliver(rawBody, { "X-Hub-Signature-256": sign(rawBody) });
 			Log.test("rejected webhook -> " + response.status);
 
 			expect(response.status).to.equal(400);
@@ -868,11 +951,15 @@ describe("AutoTest Routes", function () {
 
 		const url = "/portal/githubWebhook";
 		try {
+			// signed, or the portal refuses it before it ever tries to reach AutoTest
+			const rawBody = JSON.stringify(body);
 			response = await request(app)
 				.post(url)
-				.send(body)
+				.set("Content-Type", "application/json")
 				.set("Accept", "application/json")
-				.set("token", Config.getInstance().getProp(ConfigKey.autotestSecret));
+				.set("X-GitHub-Event", "push")
+				.set("X-Hub-Signature-256", WebhookSignature.sign(rawBody, Config.getInstance().getProp(ConfigKey.autotestSecret)))
+				.send(rawBody);
 		} catch (err) {
 			Log.test("ERROR: " + err);
 		}

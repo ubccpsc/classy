@@ -1,13 +1,15 @@
 import { expect } from "chai";
 import "mocha";
 
-import Config from "@common/Config";
+import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
 
 import Util from "@common/Util";
 import "@common/GlobalSpec";
 
 import { GitHubUtil } from "@autotest/github/GitHubUtil";
+import * as http from "http";
+import type { AddressInfo } from "net";
 
 describe("GitHubUtil", () => {
 	Config.getInstance();
@@ -134,6 +136,89 @@ describe("GitHubUtil", () => {
 	});
 
 	/**
+	 * Where the bot is willing to post. Every post carries the bot token in its Authorization
+	 * header, so the only acceptable destination is the configured GitHub API.
+	 *
+	 * Two listeners on the loopback interface stand in for "the configured API" and "somewhere
+	 * else"; what is asserted is which of them hears anything.
+	 */
+	describe("posting comments", () => {
+		const config = Config.getInstance();
+		let configured: http.Server;
+		let other: http.Server;
+		let configuredHits = 0;
+		let otherHits = 0;
+		let realAPI: string;
+		let realPostback: any;
+		let otherBase: string;
+
+		function listen(onHit: () => void): Promise<http.Server> {
+			return new Promise((resolve) => {
+				const server = http.createServer((req, res) => {
+					req.resume();
+					req.on("end", () => {
+						onHit();
+						res.writeHead(201, { "Content-Type": "application/json" });
+						res.end("{}");
+					});
+				});
+				server.listen(0, "127.0.0.1", () => resolve(server));
+			});
+		}
+
+		before(async () => {
+			configured = await listen(() => configuredHits++);
+			other = await listen(() => otherHits++);
+			realAPI = config.getProp(ConfigKey.githubAPI);
+			realPostback = config.getProp(ConfigKey.postback);
+			config.setProp(ConfigKey.githubAPI, "http://127.0.0.1:" + (configured.address() as AddressInfo).port + "/api/v3");
+			config.setProp(ConfigKey.postback, true);
+			otherBase = "http://127.0.0.1:" + (other.address() as AddressInfo).port;
+		});
+
+		beforeEach(() => {
+			configuredHits = 0;
+			otherHits = 0;
+		});
+
+		after(async () => {
+			config.setProp(ConfigKey.githubAPI, realAPI);
+			config.setProp(ConfigKey.postback, realPostback);
+			await new Promise((resolve) => configured.close(resolve));
+			await new Promise((resolve) => other.close(resolve));
+		});
+
+		const SHA = "bbe3980fff47b7d6a921e9f89c6727bea639589c";
+
+		it("Should post to the configured GitHub API.", async () => {
+			const url = config.getProp(ConfigKey.githubAPI) + "/repos/someorg/d1_project9999/commits/" + SHA + "/comments";
+			const posted = await GitHubUtil.postMarkdownToGithub({ url: url, message: "feedback" });
+
+			expect(posted).to.be.true;
+			expect(configuredHits).to.equal(1);
+			expect(otherHits).to.equal(0);
+		});
+
+		it("Should refuse to post anywhere else.", async () => {
+			const url = otherBase + "/api/v3/repos/someorg/d1_project9999/commits/" + SHA + "/comments";
+			const posted = await GitHubUtil.postMarkdownToGithub({ url: url, message: "feedback" });
+
+			expect(posted, "a post to another host must be refused").to.be.false;
+			expect(otherHits, "no request may be made to a host that is not the configured API").to.equal(0);
+			expect(configuredHits).to.equal(0);
+		});
+
+		it("Should refuse the configured host under a different path.", async () => {
+			// the API prefix is part of what is configured: same host, outside it, is not the API
+			const origin = new URL(config.getProp(ConfigKey.githubAPI)).origin;
+			const posted = await GitHubUtil.postMarkdownToGithub({ url: origin + "/somewhere/else", message: "feedback" });
+
+			expect(posted).to.be.false;
+			expect(configuredHits).to.equal(0);
+		});
+	});
+
+	/**
 	 * issue_comment webhooks, which AutoTest deliberately does not act on.
 	 *
 	 * The guard that matters is the bot mention: without it AutoTest would reply to every comment
@@ -162,7 +247,8 @@ describe("GitHubUtil", () => {
 		function issuePayload(body: string, extra: any = {}): any {
 			return {
 				comment: { body: body },
-				issue: Object.assign({ comments_url: "https://github.example/api/issues/1/comments" }, extra),
+				issue: Object.assign({ number: 7, comments_url: "https://github.example/api/issues/7/comments" }, extra),
+				repository: { name: "d1_project9999", full_name: "someorg/d1_project9999" },
 			};
 		}
 
@@ -186,6 +272,27 @@ describe("GitHubUtil", () => {
 
 			expect(posted).to.have.length(1);
 			expect(posted[0].message).to.contain("issues");
+		});
+
+		it("Should reply through the configured GitHub API, not the address in the payload.", async () => {
+			// the reply carries the bot token, so where it goes is decided by configuration alone
+			await GitHubUtil.processIssueComment(issuePayload(bot + " #d1"));
+
+			expect(posted).to.have.length(1);
+			const api = Config.getInstance().getProp(ConfigKey.githubAPI);
+			expect(posted[0].url).to.equal(api + "/repos/someorg/d1_project9999/issues/7/comments");
+			expect(posted[0].url).to.not.contain("github.example");
+		});
+
+		it("Should not reply when the payload does not identify a repository and issue.", async () => {
+			for (const broken of [
+				{ comment: { body: bot }, issue: { comments_url: "https://github.example/api/issues/7/comments" } },
+				{ comment: { body: bot }, issue: { number: "7; x" }, repository: { name: "r", full_name: "o/r" } },
+				{ comment: { body: bot }, issue: { number: 7 }, repository: { name: "../r", full_name: "o/../r" } },
+			]) {
+				await GitHubUtil.processIssueComment(broken);
+			}
+			expect(posted, "nothing to build a trustworthy reply address from").to.have.length(0);
 		});
 
 		it("Should not throw on a payload with no comment or issue at all.", async () => {
