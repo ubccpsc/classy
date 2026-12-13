@@ -4,7 +4,7 @@ import Log from "@common/Log";
 import { AutoTestResult } from "@common/types/AutoTestTypes";
 import { ContainerInput, ContainerState } from "@common/types/ContainerTypes";
 import Util from "@common/Util";
-import { exec } from "child_process";
+import { execFile } from "child_process";
 import * as crypto from "crypto";
 import * as Docker from "dockerode";
 import * as fs from "fs-extra";
@@ -12,8 +12,9 @@ import { Writable } from "stream";
 import { promisify } from "util";
 import { GitHubUrls } from "../github/GitHubUrls";
 
-// exec is callback-only; this is the await-able form of it
-const execAsync = promisify(exec);
+// execFile is callback-only; this is the await-able form of it. execFile, not exec: the program
+// gets its arguments as they are, with no shell to read anything in them as a command.
+const execFileAsync = promisify(execFile);
 
 export class GradingJob {
 	public readonly record: AutoTestResult;
@@ -186,7 +187,7 @@ export class GradingJob {
 			// Change the permissions so that the grading container can read the files.
 			const user = Config.getInstance().getProp(ConfigKey.dockerUid);
 			try {
-				await execAsync(`chown -R ${user} ${this.path}`);
+				await execFileAsync("chown", ["-R", String(user), this.path]);
 			} catch (error) {
 				Log.error("GradingJob::prepare() - Failed to change owner. " + error);
 				throw error;

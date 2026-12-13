@@ -1,8 +1,10 @@
 import Log from "@common/Log";
 import Util from "@common/Util";
+import { execFile } from "child_process";
+import { promisify } from "util";
 
 const tmp = require("tmp-promise");
-const exec = require("child-process-promise").exec;
+const execFileAsync = promisify(execFile);
 
 /**
  * Rewrites a repository URL so it carries the bot token, producing
@@ -167,11 +169,21 @@ export class RepoImporter {
 		return finalPath;
 	}
 
+	/**
+	 * Runs one step of the import and reports what it printed.
+	 *
+	 * The program is started directly and given its arguments as they are. There is no shell, so
+	 * nothing in an argument (a branch name, a path, a URL) can run as a command of its own.
+	 */
+	private async run(step: string, program: string, args: string[], cwd?: string): Promise<void> {
+		const result = await execFileAsync(program, args, { cwd: cwd });
+		Log.info("GitHubActions::importRepoFS(..)::" + step + " - done");
+		this.report(result, step);
+	}
+
 	private async cloneRepo(authedImportRepo: string, repoPath: string): Promise<void> {
 		Log.info("GitHubActions::importRepoFS(..)::cloneRepo() - cloning: " + this.importRepo);
-		const result = await exec(`git clone -q ${authedImportRepo} ${repoPath}`);
-		Log.info("GitHubActions::importRepoFS(..)::cloneRepo() - done");
-		this.report(result, "cloneRepo()");
+		await this.run("cloneRepo()", "git", ["clone", "-q", authedImportRepo, repoPath]);
 	}
 
 	private async checkout(repoPath: string, branch: string): Promise<void> {
@@ -179,56 +191,55 @@ export class RepoImporter {
 			Log.info(`GitHubActions::importRepoFS(..)::checkout() - Using default branch`);
 			return;
 		}
+		if (branch.startsWith("-")) {
+			throw new Error("the branch in the import URL cannot start with a dash: " + branch);
+		}
 		Log.info(`GitHubActions::importRepoFS(..)::checkout() - Checking out "${branch}"`);
-		const result = await exec(`cd ${repoPath} && git checkout ${branch}`);
-		Log.info("GitHubActions::importRepoFS(..)::checkout() - done");
-		this.report(result, "checkout()");
+		await this.run("checkout()", "git", ["checkout", branch], repoPath);
 	}
 
 	private async moveFiles(originPath: string, filesLocation: string, destPath: string): Promise<void> {
 		Log.info("GitHubActions::importRepoFS(..)::moveFiles( " + originPath + ", " + filesLocation + ", " + destPath + ") - moving files");
-		const result = await exec(`cp -r ${originPath}/${filesLocation} ${destPath}`);
-		Log.info("GitHubActions::importRepoFS(..)::moveFiles(..) - done");
-		this.report(result, "moveFiles(..)");
+		if (filesLocation.split("/").includes("..")) {
+			throw new Error("the path in the import URL cannot leave the repository: " + filesLocation);
+		}
+		// NOTE: the one step that needs a shell, because the path may hold wildcards (dir/*) that
+		// only a shell expands. The path is passed to it as a parameter ($2), not written into the
+		// command, so nothing in it runs. With IFS empty it is not split at spaces either: it stays
+		// one path under the seed, and the only thing done to it is matching wildcards against files.
+		await this.run("moveFiles(..)", "sh", ["-c", 'IFS=; cp -r "$1"/$2 "$3"', "sh", originPath, filesLocation, destPath]);
 	}
 
 	private async removeGitDir(repoPath: string): Promise<void> {
 		Log.info("GitHubActions::importRepoFS(..)::removeGitDir() - removing .git from cloned repo");
-		const result = await exec(`cd ${repoPath} && rm -rf .git`);
-		Log.info("GitHubActions::importRepoFS(..)::removeGitDir() - done");
-		this.report(result, "removeGitDir()");
+		await this.run("removeGitDir()", "rm", ["-rf", ".git"], repoPath);
 	}
 
 	private async initGitDir(repoPath: string): Promise<void> {
 		Log.info("GitHubActions::importRepoFS(..)::initGitDir() - start");
-		const result = await exec(`cd ${repoPath} && git init -q && git branch -m main`);
-		Log.info("GitHubActions::importRepoFS(..)::initGitDir() - done");
-		this.report(result, "initGitDir()");
+		await this.run("initGitDir()", "git", ["init", "-q"], repoPath);
+		await this.run("initGitDir()", "git", ["branch", "-m", "main"], repoPath);
 	}
 
 	private async changeGitRemote(repoPath: string, authedStudentRepo: string): Promise<void> {
 		Log.info("GitHubActions::importRepoFS(..)::changeGitRemote() - start");
-		const command = `cd ${repoPath} && git remote add origin ${authedStudentRepo}.git && git fetch --all -q`;
-		const result = await exec(command);
-		Log.info("GitHubActions::importRepoFS(..)::changeGitRemote() - done");
-		this.report(result, "changeGitRemote()");
+		await this.run("changeGitRemote()", "git", ["remote", "add", "origin", authedStudentRepo + ".git"], repoPath);
+		await this.run("changeGitRemote()", "git", ["fetch", "--all", "-q"], repoPath);
 	}
 
 	private async addFilesToRepo(repoPath: string): Promise<void> {
 		Log.info("GitHubActions::importRepoFS(..)::addFilesToRepo() - start");
-		const command = `cd ${repoPath} && git config user.email "classy@cs.ubc.ca" && git config user.name "classy" && git add . && git commit -q -m "Starter files"`;
-		const result = await exec(command);
-		Log.info("GitHubActions::importRepoFS(..)::addFilesToRepo() - done");
-		this.report(result, "addFilesToRepo()");
+		await this.run("addFilesToRepo()", "git", ["config", "user.email", "classy@cs.ubc.ca"], repoPath);
+		await this.run("addFilesToRepo()", "git", ["config", "user.name", "classy"], repoPath);
+		await this.run("addFilesToRepo()", "git", ["add", "."], repoPath);
+		await this.run("addFilesToRepo()", "git", ["commit", "-q", "-m", "Starter files"], repoPath);
 	}
 
 	private async pushToNewRepo(repoPath: string): Promise<void> {
 		const pushStart = Date.now();
 		Log.info("GitHubActions::importRepoFS(..)::pushToNewRepo() - start");
-		const command = `cd ${repoPath} && git push -q origin main`;
-		const result = await exec(command);
-		Log.info("GitHubActions::importRepoFS(..)::pushToNewRepo() - done; took: " + Util.took(pushStart));
-		this.report(result, "pushToNewRepo()");
+		await this.run("pushToNewRepo()", "git", ["push", "-q", "origin", "main"], repoPath);
+		Log.info("GitHubActions::importRepoFS(..)::pushToNewRepo() - took: " + Util.took(pushStart));
 	}
 
 	/**

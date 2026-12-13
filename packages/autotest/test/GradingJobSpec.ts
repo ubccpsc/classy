@@ -232,6 +232,28 @@ describe("GradingJob", function () {
 			// graders that look at the remote still see where the code came from
 			expect(git("-C", job.path + "/assn", "remote", "get-url", "origin")).to.equal(input.target.cloneURL);
 		});
+
+		it("Should hand the run directory over without running the configured user id as a command.", async function () {
+			const input = JSON.parse(JSON.stringify(TestData.inputRecordA)) as ContainerInput;
+			input.target.commitSHA = sha;
+			input.target.cloneURL = config.getProp(ConfigKey.githubHost) + "/classytest/prepareSpec.git";
+			const job = new GradingJob(input);
+			jobPath = job.path;
+			const marker = root + "/marker";
+			config.setProp(ConfigKey.dockerUid, process.getuid() + " " + job.path + "; touch " + marker + "; true");
+
+			let err: Error = null;
+			try {
+				await job.prepare();
+			} catch (e) {
+				err = e;
+			} finally {
+				config.setProp(ConfigKey.dockerUid, String(process.getuid()));
+			}
+
+			expect(err, "that is not a user id, so the hand-over must fail").to.not.be.null;
+			expect(await fs.pathExists(marker), "nothing in the value may run").to.be.false;
+		});
 	});
 
 	describe("#runDirectory", function () {
