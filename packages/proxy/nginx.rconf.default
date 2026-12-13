@@ -38,6 +38,25 @@ http {
 
         resolver 127.0.0.1;
 
+        # The portal's AutoTest routes accept the shared AutoTest secret, which can record grades.
+        # AutoTest calls them on the internal network (BACKEND_URL), so they are not served here...
+        location = /portal/at {
+            return 404;
+        }
+        location /portal/at/ {
+            return 404;
+        }
+        # ...except the grading image routes, which the admin pages use (the portal requires an admin)
+        location /portal/at/docker/ {
+            # kill cache (https://stackoverflow.com/a/45285696)
+            add_header Last-Modified $date_gmt;
+            add_header Cache-Control 'no-store, no-cache';
+            if_modified_since off;
+            expires off;
+            etag off;
+            proxy_pass         "https://portal:<%= ENV["BACKEND_PORT"] %>/portal/at/docker/";
+        }
+
         # pass requests to the portal service (which is automatically defined in the hosts file by docker)
         location / {
             # kill cache (https://stackoverflow.com/a/45285696)

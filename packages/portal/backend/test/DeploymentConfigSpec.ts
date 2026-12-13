@@ -39,4 +39,32 @@ describe("Deployment configuration", function () {
 			}
 		}
 	});
+
+	/**
+	 * AutoTest calls the portal's /portal/at routes on the internal network (BACKEND_URL), and they
+	 * accept the shared AutoTest secret, which can record grades. Nothing outside needs them except
+	 * the grading image routes the admin pages use, so the proxy answers the rest itself.
+	 */
+	it("Should not pass the portal's AutoTest routes through the public proxy, except the image routes.", function () {
+		const files = ["packages/proxy/nginx.rconf.default"];
+		for (const plugin of fs.readdirSync(root + "/plugins")) {
+			if (fs.existsSync(root + "/plugins/" + plugin + "/nginx/nginx.rconf")) {
+				files.push("plugins/" + plugin + "/nginx/nginx.rconf");
+			}
+		}
+		expect(files, "setup: found the plugin configurations").to.include("plugins/default/nginx/nginx.rconf");
+		// the body of a location block, e.g. `location = /portal/at { return 404; }`
+		const location = (conf: string, match: string): string => {
+			const start = conf.indexOf("location " + match + " {");
+			return start < 0 ? null : conf.substring(start, conf.indexOf("}", start));
+		};
+		for (const file of files) {
+			const conf = fs.readFileSync(root + "/" + file, "utf8");
+			expect(location(conf, "= /portal/at"), file).to.contain("return 404;");
+			expect(location(conf, "/portal/at/"), file).to.contain("return 404;");
+			expect(location(conf, "/portal/at/docker/"), file).to.contain(
+				'proxy_pass         "https://portal:<%= ENV["BACKEND_PORT"] %>/portal/at/docker/";'
+			);
+		}
+	});
 });
