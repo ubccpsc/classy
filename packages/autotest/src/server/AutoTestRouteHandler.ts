@@ -3,6 +3,7 @@ import Log from "@common/Log";
 import { CommitTarget } from "@common/types/ContainerTypes";
 import Util from "@common/Util";
 import { WebhookSignature } from "@common/WebhookSignature";
+import * as crypto from "crypto";
 import Docker from "dockerode";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import * as fs from "fs";
@@ -13,6 +14,7 @@ import { AutoTest } from "../autotest/AutoTest";
 import { ClassPortal } from "../autotest/ClassPortal";
 import { MongoDataStore } from "../autotest/DataStore";
 import { GitHubAutoTest } from "../github/GitHubAutoTest";
+import { GitHubUrls } from "../github/GitHubUrls";
 import { GitHubUtil } from "../github/GitHubUtil";
 
 declare module "fastify" {
@@ -196,6 +198,56 @@ export default class AutoTestRouteHandler {
 		return { socketPath: AutoTestRouteHandler.DEFAULT_DOCKER_SOCKET };
 	}
 
+	/**
+	 * Lets a request through only if it carries the AutoTest secret in its `token` header.
+	 *
+	 * The answer for a refusal is the one removeDockerImage has always given, so the portal (and
+	 * the admin UI behind it) sees the same thing from all three image endpoints.
+	 */
+	public static async requireSecret(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+		const expected = Config.getInstance().getProp(ConfigKey.autotestSecret);
+		const provided = request.headers.token;
+		// fail closed on an unset secret; compare hashes so the comparison is constant-time
+		// whatever the lengths are
+		const digest = (value: string) => crypto.createHash("sha256").update(value, "utf8").digest();
+		const matches =
+			typeof expected === "string" &&
+			expected.length > 0 &&
+			typeof provided === "string" &&
+			crypto.timingSafeEqual(digest(provided), digest(expected)) === true;
+		if (matches === false) {
+			Log.warn("AutoTestRouteHandler::requireSecret(..) - refused; " + request.method + " " + request.url.split("?")[0]);
+			reply.code(403).send({ success: false, message: "Invalid request (secret mismatch)." });
+		}
+	}
+
+	/**
+	 * The image tags a build may produce: "grader", or "grader:<label>".
+	 *
+	 * This is all the admin UI ever asks for (AdminDeliverablesTab builds "grader" + ":" + label),
+	 * and all that deliverables can select. The daemon is the host's own, though, and a build can
+	 * be tagged anything: "mongo:5.0.14" would replace the image compose starts next.
+	 */
+	private static readonly GRADER_TAG = /^grader(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$/;
+
+	/**
+	 * The remote to hand the daemon for a build: the one asked for, with the image-build token
+	 * added only when it is a repository on the configured GitHub host.
+	 *
+	 * NOTE: the token exists to open private grader repositories on our GitHub. It used to be
+	 * spliced into whatever https:// remote the request named, which sent it to that host.
+	 * Building from somewhere else is still allowed -- public grader repositories are a normal
+	 * thing -- it just happens without our credentials.
+	 */
+	private static remoteWithCredentials(remote: string): string {
+		const config = Config.getInstance();
+		const token = config.hasProp(ConfigKey.githubDockerToken) === true ? config.getProp(ConfigKey.githubDockerToken) : null;
+		if (typeof token !== "string" || token.length === 0 || GitHubUrls.isCloneUrl(remote) === false) {
+			return remote;
+		}
+		return remote.replace("https://", "https://" + token + "@");
+	}
+
 	public static async getDockerImages(request: FastifyRequest, reply: FastifyReply): Promise<FastifyReply> {
 		try {
 			const docker = AutoTestRouteHandler.getDocker();
@@ -228,31 +280,24 @@ export default class AutoTestRouteHandler {
 
 		// NOTE: validation happens before the socket is hijacked below. Once hijacked, Fastify is
 		// out of the picture and there is no way to send a normal error response.
-		if (typeof body?.remote === "undefined") {
-			reply.code(400).send("remote parameter missing");
-			return;
+		for (const name of ["remote", "tag", "file"]) {
+			if (typeof body?.[name] === "undefined") {
+				reply.code(400).send(name + " parameter missing");
+				return;
+			}
+			if (typeof body[name] !== "string" || body[name].length === 0) {
+				reply.code(400).send(name + " parameter must be a non-empty string");
+				return;
+			}
 		}
-		if (typeof body?.tag === "undefined") {
-			reply.code(400).send("tag parameter missing");
-			return;
-		}
-		if (typeof body?.file === "undefined") {
-			reply.code(400).send("file parameter missing");
+		if (AutoTestRouteHandler.GRADER_TAG.test(body.tag) === false) {
+			reply.code(400).send("tag parameter must be 'grader' or 'grader:<label>'");
 			return;
 		}
 
-		const tag = body.tag;
-		const file = body.file;
-		let remote;
-
-		if (Config.getInstance().hasProp(ConfigKey.githubDockerToken) === true) {
-			// repo protected by the githubDockerToken from .env
-			const token = Config.getInstance().getProp(ConfigKey.githubDockerToken);
-			remote = token ? body.remote.replace("https://", "https://" + token + "@") : body.remote;
-		} else {
-			// public repo
-			remote = body.remote;
-		}
+		const tag: string = body.tag;
+		const file: string = body.file;
+		const remote = AutoTestRouteHandler.remoteWithCredentials(body.remote);
 
 		const dockerOptions = { remote, t: tag, dockerfile: file };
 		const reqParams = querystring.stringify(dockerOptions);
@@ -346,13 +391,6 @@ export default class AutoTestRouteHandler {
 
 			if (tag === undefined || tag.length < 1) {
 				throw new Error("Docker image tag not provided.");
-			}
-
-			const providedSecret = request.headers.token;
-			if (Config.getInstance().getProp(ConfigKey.autotestSecret) !== providedSecret) {
-				return reply.code(403).send({ success: false, message: "Invalid request (secret mismatch)." });
-			} else {
-				Log.info("AutoTestRouteHandler::removeDockerImage(..) - valid request; token matched");
 			}
 
 			const images = await docker.listImages({ filters: { reference: ["grader"] } });

@@ -8,6 +8,8 @@ import Log from "@common/Log";
 import { TestHarness } from "@common/TestHarness";
 import { WebhookSignature } from "@common/WebhookSignature";
 import type * as http from "http";
+import { createServer } from "http";
+import type { AddressInfo } from "net";
 import request from "supertest";
 
 describe("AutoTest AutoTestServer", function () {
@@ -41,6 +43,9 @@ describe("AutoTest AutoTestServer", function () {
 		expect(app).to.not.be.null; // this is a terrible assert but need some indication (other than log output) that this failed.
 	});
 
+	// what the portal presents on every call to the image endpoints
+	const atSecret = (): string => Config.getInstance().getProp(ConfigKey.autotestSecret);
+
 	async function createImage(opts: any) {
 		Log.test("createImage(); start");
 
@@ -60,7 +65,7 @@ describe("AutoTest AutoTestServer", function () {
 
 		Log.test("createImage(); requesting image creation");
 		const url = "/docker/image";
-		const res = await request(app).post(url).set("user", TestHarness.ADMIN1.github).parse(streamParser).send(opts);
+		const res = await request(app).post(url).set("token", atSecret()).parse(streamParser).send(opts);
 
 		Log.test("createImage(); image creation requested");
 
@@ -175,7 +180,7 @@ describe("AutoTest AutoTestServer", function () {
 		try {
 			Log.test("requesting docker listing");
 			const url = "/docker/images";
-			res = await request(app).get(url).set("user", TestHarness.ADMIN1.github);
+			res = await request(app).get(url).set("token", atSecret());
 			Log.test("docker listing returned");
 		} catch (err) {
 			res = err;
@@ -224,7 +229,7 @@ describe("AutoTest AutoTestServer", function () {
 		// invalid repo
 		const opts = {
 			remote: "https://github.com/INVALID/base.git",
-			tag: "tagname",
+			tag: "grader:badremote",
 			file: "Dockerfile",
 		};
 
@@ -252,19 +257,179 @@ describe("AutoTest AutoTestServer", function () {
 
 	it("Should reject an image build that is missing required parameters.", async function () {
 		const cases = [
-			{ missing: "remote", body: { tag: "tagname", file: "Dockerfile" } },
+			{ missing: "remote", body: { tag: "grader", file: "Dockerfile" } },
 			{ missing: "tag", body: { remote: "https://github.com/minidocks/base.git", file: "Dockerfile" } },
-			{ missing: "file", body: { remote: "https://github.com/minidocks/base.git", tag: "tagname" } },
+			{ missing: "file", body: { remote: "https://github.com/minidocks/base.git", tag: "grader" } },
 		];
 
 		for (const c of cases) {
-			const res = await request(app).post("/docker/image").set("user", TestHarness.ADMIN1.github).send(c.body);
+			const res = await request(app).post("/docker/image").set("token", atSecret()).send(c.body);
 			Log.test("missing " + c.missing + " -> " + res.status + "; body: " + JSON.stringify(res.text));
 
 			expect(res.status, "missing " + c.missing + " should be rejected").to.equal(400);
 			expect(res.text, "error should name the missing parameter").to.contain(c.missing);
 		}
 	}).timeout(TIMEOUT);
+
+	/**
+	 * Who may use the image endpoints, and what a build is allowed to be.
+	 *
+	 * NOTE: a stub stands in for the Docker daemon here (DOCKER_HOST is pointed at a listener on
+	 * the loopback interface), so nothing in this block can start a real build -- including on
+	 * code where one of these checks is missing. What the stub hears is what AutoTest would have
+	 * asked the daemon to do.
+	 */
+	describe("image endpoints", function () {
+		const config = Config.getInstance();
+		const DOCKER_TOKEN = "stub-image-build-token-0123456789";
+		const GH_HOST = "https://github.example.test";
+		const builds: string[] = [];
+		let daemon: http.Server;
+		let realDockerHost: string | undefined;
+		let realGithubHost: string;
+		let realDockerToken: string;
+
+		before(async function () {
+			daemon = createServer((req, res) => {
+				req.resume();
+				req.on("end", () => {
+					builds.push(req.url);
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end('{"stream":"Successfully built stub\\n"}\n');
+				});
+			});
+			await new Promise<void>((resolve) => daemon.listen(0, "127.0.0.1", resolve));
+
+			realDockerHost = process.env.DOCKER_HOST;
+			process.env.DOCKER_HOST = "tcp://127.0.0.1:" + (daemon.address() as AddressInfo).port;
+			realGithubHost = config.getProp(ConfigKey.githubHost);
+			realDockerToken = config.getProp(ConfigKey.githubDockerToken);
+			config.setProp(ConfigKey.githubHost, GH_HOST);
+			config.setProp(ConfigKey.githubDockerToken, DOCKER_TOKEN);
+		});
+
+		after(async function () {
+			if (typeof realDockerHost === "undefined") {
+				delete process.env.DOCKER_HOST;
+			} else {
+				process.env.DOCKER_HOST = realDockerHost;
+			}
+			config.setProp(ConfigKey.githubHost, realGithubHost);
+			config.setProp(ConfigKey.githubDockerToken, realDockerToken);
+			await new Promise((resolve) => daemon.close(resolve));
+		});
+
+		beforeEach(function () {
+			builds.length = 0;
+		});
+
+		function build(body: any, headers: { [name: string]: string } = { token: atSecret() }) {
+			return request(app)
+				.post("/docker/image")
+				.set(headers)
+				.send(body)
+				.buffer(true)
+				.parse((res: any, callback: any) => {
+					let text = "";
+					res.on("data", (chunk: any) => (text += chunk.toString()));
+					res.on("end", () => callback(null, text));
+				});
+		}
+
+		/** The `remote` AutoTest asked the daemon to build from, for the single build made. */
+		function remoteBuilt(): string {
+			expect(builds, "exactly one build should have reached the daemon").to.have.lengthOf(1);
+			return new URL("http://daemon" + builds[0]).searchParams.get("remote");
+		}
+
+		const valid = { remote: GH_HOST + "/someorg/grader.git#main", tag: "grader:d1", file: "Dockerfile" };
+
+		it("Should refuse to list, build or delete for a caller without the AutoTest secret.", async function () {
+			// AutoTest is only reachable on the internal network, but that is not who is allowed:
+			// the portal is, and it says so by presenting the secret. A `user` header is not a credential.
+			const callers: Array<{ [name: string]: string }> = [{}, { token: "NOT_THE_SECRET" }, { user: TestHarness.ADMIN1.github }];
+			for (const headers of callers) {
+				const who = JSON.stringify(headers);
+
+				const listed = await request(app).get("/docker/images").set(headers);
+				expect(listed.status, "list as " + who).to.equal(403);
+
+				const built = await build(valid, headers);
+				expect(built.status, "build as " + who).to.equal(403);
+				expect(builds, "build as " + who + " must not reach the daemon").to.have.lengthOf(0);
+
+				const deleted = await request(app).del("/docker/image/sometag").set(headers);
+				expect(deleted.status, "delete as " + who).to.equal(403);
+			}
+		});
+
+		it("Should build with the image-build token when the remote is on the configured GitHub host.", async function () {
+			const res = await build(valid);
+
+			expect(res.status).to.equal(200);
+			expect(remoteBuilt()).to.equal(GH_HOST.replace("https://", "https://" + DOCKER_TOKEN + "@") + "/someorg/grader.git#main");
+		});
+
+		it("Should build from another host without attaching the token.", async function () {
+			// the token opens private repositories on OUR GitHub; it is not sent anywhere else
+			const elsewhere = [
+				"https://elsewhere.invalid/someorg/grader.git",
+				"https://elsewhere.invalid/someorg/grader.git#main:docker",
+				GH_HOST + ".elsewhere.invalid/someorg/grader.git", // our host as a prefix of another
+				GH_HOST.replace("https://", "https://elsewhere.invalid/") + "/someorg/grader.git", // our host as a path
+			];
+			for (const remote of elsewhere) {
+				builds.length = 0;
+				const res = await build({ ...valid, remote: remote });
+
+				expect(res.status, remote).to.equal(200);
+				expect(remoteBuilt(), "built from exactly what was asked for").to.equal(remote);
+				expect(builds[0], remote).to.not.contain(DOCKER_TOKEN);
+			}
+		});
+
+		it("Should only build images named grader.", async function () {
+			// the daemon is the host's: a build tagged mongo:5.0.14 would replace what compose runs next
+			for (const tag of [
+				"mongo:5.0.14",
+				"portal",
+				"classy-autotest:latest",
+				"grader/x",
+				"grader:",
+				"grader:a b",
+				"Grader",
+				"grader:../x",
+				"",
+			]) {
+				const res = await build({ ...valid, tag: tag });
+				expect(res.status, "tag: " + tag).to.equal(400);
+				expect(builds, "tag: " + tag + " must not reach the daemon").to.have.lengthOf(0);
+			}
+			for (const tag of ["grader", "grader:d1", "grader:v1.2_final-3"]) {
+				builds.length = 0;
+				const res = await build({ ...valid, tag: tag });
+				expect(res.status, "tag: " + tag).to.equal(200);
+				expect(new URL("http://daemon" + builds[0]).searchParams.get("t")).to.equal(tag);
+			}
+		});
+
+		it("Should reject a build whose parameters are not strings.", async function () {
+			const malformed: any[] = [
+				{ ...valid, remote: 7 },
+				{ ...valid, remote: { href: valid.remote } },
+				{ ...valid, remote: [valid.remote] },
+				{ ...valid, remote: "" },
+				{ ...valid, file: { name: "Dockerfile" } },
+				{ ...valid, file: "" },
+				{ ...valid, tag: ["grader"] },
+			];
+			for (const body of malformed) {
+				const res = await build(body);
+				expect(res.status, JSON.stringify(body)).to.equal(400);
+				expect(builds, JSON.stringify(body)).to.have.lengthOf(0);
+			}
+		});
+	});
 
 	it("Should refuse to remove a docker image without the AutoTest secret.", async function () {
 		// the secret is checked before the daemon is contacted, so this holds even where Docker
@@ -278,11 +443,10 @@ describe("AutoTest AutoTestServer", function () {
 	}).timeout(TIMEOUT);
 
 	it("Should report a removal request for a tag that matches no image.", async function () {
-		const atSecret = Config.getInstance().getProp(ConfigKey.autotestSecret);
 		const res = await request(app)
 			.del("/docker/image/tagThatMatchesNothing" + Date.now())
 			.set("user", TestHarness.ADMIN1.github)
-			.set("token", atSecret);
+			.set("token", atSecret());
 		Log.test("remove unknown tag -> " + res.status + "; body: " + JSON.stringify(res.body));
 
 		expect(res.status).to.equal(400);
@@ -297,9 +461,8 @@ describe("AutoTest AutoTestServer", function () {
 		// now falls back to untagging by RepoTag, which is what the admin actually wants and is
 		// always permitted. The build test above guarantees a `grader` image exists.
 		TestHarness.requiresDocker(this);
-		const atSecret = Config.getInstance().getProp(ConfigKey.autotestSecret);
 
-		const before = await request(app).get('/docker/images?filters={"reference":["grader"]}').set("user", TestHarness.ADMIN1.github);
+		const before = await request(app).get('/docker/images?filters={"reference":["grader"]}').set("token", atSecret());
 		expect(before.status).to.equal(200);
 		expect(before.body, "the build test should have left a grader image").to.have.length.greaterThan(0);
 		const imgId: string = before.body[0].Id;
@@ -307,12 +470,12 @@ describe("AutoTest AutoTestServer", function () {
 		const res = await request(app)
 			.del("/docker/image/" + imgId)
 			.set("user", TestHarness.ADMIN1.github)
-			.set("token", atSecret);
+			.set("token", atSecret());
 		Log.test("remove -> " + res.status + "; body: " + JSON.stringify(res.body));
 		expect(res.status).to.equal(200);
 		expect(res.body?.success).to.equal(true);
 
-		const after = await request(app).get('/docker/images?filters={"reference":["grader"]}').set("user", TestHarness.ADMIN1.github);
+		const after = await request(app).get('/docker/images?filters={"reference":["grader"]}').set("token", atSecret());
 		expect(
 			after.body.map((i: any) => i.Id),
 			"the grader tag must be gone"

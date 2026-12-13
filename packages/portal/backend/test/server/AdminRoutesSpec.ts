@@ -320,6 +320,46 @@ describe("Admin Routes", function () {
 		}).timeout(60000);
 	});
 
+	it("Should have a guard on every route that is not on the list of deliberately public ones.", async function () {
+		// The sweep above covers /portal/admin/*. Three admin-only routes lived outside that prefix
+		// (the grading-image routes under /portal/at/docker/) with no guard at all: each handler did
+		// its own check, and that check looked only at the `user` header. A route registered without
+		// a preHandler now has to be named here, with the reason it does not need one, or this fails.
+		const PUBLIC: { [route: string]: string } = {
+			"GET /portal/config": "the frontend reads this before anyone has logged in; no secrets",
+			"GET /portal/auth": "starts the GitHub OAuth flow",
+			"GET /authCallback": "finishes the GitHub OAuth flow",
+			"GET /portal/getCredentials": "validates the user and token it is given, in the handler",
+			"GET /portal/logout": "ends a session, in the handler",
+			"POST /portal/githubWebhook": "GitHub cannot log in; the delivery's signature is verified in the handler",
+			"GET /portal/person": "student route: the handler validates the caller and answers about them only",
+			"GET /portal/grades": "student route: as above",
+			"GET /portal/teams": "student route: as above",
+			"GET /portal/repos": "student route: as above",
+			"GET /portal/handbacks": "student route: as above",
+			"GET /portal/handback/:delivId/:fileName": "student route: as above",
+			"POST /portal/team": "student route: as above",
+			"GET /portal/resource/*": "student route: the handler validates the caller and checks the path's audience",
+		};
+
+		const routes = server
+			.getRegisteredRoutes()
+			.filter((r) => r.method !== "HEAD" && r.method !== "OPTIONS" && (r.url.startsWith("/portal/") || r.url === "/authCallback"));
+		expect(routes.length, "sanity: the API registered").to.be.greaterThan(40);
+
+		const unguarded = routes
+			.filter((r) => r.guards.length === 0)
+			.map((r) => r.method + " " + r.url)
+			.filter((key) => typeof PUBLIC[key] === "undefined");
+		expect(unguarded, "registered with no preHandler and not listed as public:\n" + unguarded.join("\n")).to.deep.equal([]);
+
+		// and the list does not rot: everything on it is still a registered, unguarded route
+		const registered = routes.filter((r) => r.guards.length === 0).map((r) => r.method + " " + r.url);
+		for (const key of Object.keys(PUBLIC)) {
+			expect(registered, "listed as public but not an unguarded route any more: " + key).to.include(key);
+		}
+	});
+
 	it("Should serve the same people from /people and the /students alias.", async function () {
 		// /portal/admin/students predates the view parameter; it must keep working unchanged
 		const viaPeople = await request(app).get("/portal/admin/people").set({ user: userName, token: userToken });

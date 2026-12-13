@@ -129,8 +129,16 @@ describe("AutoTest Routes", function () {
 		// Classy's config at itself, so this works the same on a dev machine and on CI.
 		const stub = new StubAutoTestService();
 
+		// NOTE: real credentials, as the admin UI sends them: a Person.id and that person's token.
+		// These routes used to look only at the `user` header, so the tests did too.
+		const admin = { user: TestHarness.ADMIN1.id, token: TestHarness.REALTOKEN };
+		const student = { user: TestHarness.USER1.id, token: TestHarness.REALTOKEN };
+		const staff = { user: TestHarness.STAFF1.id, token: "staffTokenFor_AutoTestRoutesSpec" };
+		const secret = (): string => Config.getInstance().getProp(ConfigKey.autotestSecret);
+
 		before(async function () {
 			await stub.start();
+			await DatabaseController.getInstance().writeAuth({ personId: staff.user, token: staff.token });
 		});
 
 		after(async function () {
@@ -151,7 +159,7 @@ describe("AutoTest Routes", function () {
 
 			const response = await request(app)
 				.get("/portal/at/docker/images?filters=" + encodeURIComponent(filters))
-				.set({ user: TestHarness.ADMIN1.github });
+				.set(admin);
 
 			expect(response.status).to.equal(200);
 			const forwarded = stub.onlyRequest();
@@ -190,7 +198,7 @@ describe("AutoTest Routes", function () {
 			await fetch(url, { method: "GET" });
 
 			stub.body = { deleted: true };
-			const response = await request(app).delete("/portal/at/docker/image/d0-latest").set({ user: TestHarness.ADMIN1.github });
+			const response = await request(app).delete("/portal/at/docker/image/d0-latest").set(admin);
 
 			expect(response.status).to.equal(200);
 			const forwarded = stub.onlyRequest();
@@ -199,7 +207,7 @@ describe("AutoTest Routes", function () {
 
 		it("Should refuse to list Docker images for a student.", async function () {
 			// the Docker endpoints are admin-only, and nothing exercised that check
-			const response = await request(app).get("/portal/at/docker/images").set({ user: TestHarness.USER1.github });
+			const response = await request(app).get("/portal/at/docker/images").set(student);
 			Log.test("student list -> " + response.status);
 
 			expect(response.status).to.equal(401);
@@ -207,17 +215,120 @@ describe("AutoTest Routes", function () {
 		});
 
 		it("Should refuse to list Docker images for an unknown user.", async function () {
-			const response = await request(app).get("/portal/at/docker/images").set({ user: "userThatDoesNotExist" });
+			const response = await request(app).get("/portal/at/docker/images").set({ user: "userThatDoesNotExist", token: "anything" });
 			Log.test("unknown user list -> " + response.status);
 
-			expect(response.status).to.equal(400);
+			expect(response.status).to.equal(401);
 			expect(stub.requests).to.have.lengthOf(0);
+		});
+
+		/**
+		 * The three image routes start builds on the host's Docker daemon, list its images and
+		 * delete them. They are admin-only, and "admin" means what it means on every other admin
+		 * route: a user AND that user's token. They used to check the `user` header alone, so
+		 * naming an admin was enough.
+		 */
+		describe("who may use the image routes", function () {
+			const build = { tag: "grader", remote: "https://example.com/grader.git", file: "Dockerfile" };
+
+			function attempts(headers: { [name: string]: string }): Array<[string, () => request.Test]> {
+				return [
+					["list", () => request(app).get("/portal/at/docker/images").set(headers)],
+					["build", () => postBuild(headers, build)],
+					["delete", () => request(app).delete("/portal/at/docker/image/d0-latest").set(headers)],
+				];
+			}
+
+			async function expectRefused(who: string, headers: { [name: string]: string }): Promise<void> {
+				for (const [what, attempt] of attempts(headers)) {
+					stub.reset();
+					const response = await attempt();
+					Log.test(who + " " + what + " -> " + response.status);
+					expect(response.status, who + ": " + what).to.equal(401);
+					expect(stub.requests, who + ": " + what + " must not reach AutoTest").to.have.lengthOf(0);
+				}
+			}
+
+			it("Should refuse a caller who names an admin but has no token.", async function () {
+				await expectRefused("admin id, no token", { user: TestHarness.ADMIN1.id });
+				await expectRefused("admin github id, no token", { user: TestHarness.ADMIN1.github });
+			});
+
+			it("Should refuse a caller who names an admin with the wrong token.", async function () {
+				await expectRefused("admin, wrong token", { user: TestHarness.ADMIN1.id, token: "not-the-admins-token" });
+				await expectRefused("admin github id, wrong token", { user: TestHarness.ADMIN1.github, token: "not-the-admins-token" });
+			});
+
+			it("Should refuse a caller with no credentials at all.", async function () {
+				await expectRefused("anonymous", {});
+			});
+
+			it("Should refuse a student and a staff member who are properly logged in.", async function () {
+				await expectRefused("student", student);
+				await expectRefused("staff", staff);
+			});
+
+			it("Should refuse the AutoTest secret presented as a user's token.", async function () {
+				// AuthController treats the secret as staff for a user who does not exist; staff is not admin
+				await expectRefused("secret as token", { user: "userThatDoesNotExist", token: secret() });
+			});
+
+			it("Should let a properly logged-in admin use all three.", async function () {
+				for (const [what, attempt] of attempts(admin)) {
+					stub.reset();
+					stub.body = what === "list" ? [] : { deleted: true };
+					stub.stream = what === "build" ? ["Step 1/1 : FROM scratch\n"] : null;
+					const response = await attempt();
+					expect(response.status, what).to.equal(200);
+					expect(stub.requests, what).to.have.lengthOf(1);
+				}
+			});
+		});
+
+		/**
+		 * What the portal sends on to AutoTest. AutoTest's image endpoints require the shared
+		 * secret, so the portal supplies it; and nothing of the admin's own (their session token,
+		 * their cookies) has any business on the internal network or in AutoTest's logs.
+		 */
+		describe("what the image routes forward", function () {
+			const callerHeaders = { ...admin, Cookie: "token=" + admin.token + "__" + admin.user };
+
+			function expectForwardedAsPortal(what: string): void {
+				const forwarded = stub.onlyRequest();
+				expect(forwarded.headers.token, what + ": carries the AutoTest secret").to.equal(secret());
+				expect(forwarded.headers.user, what + ": not the admin's user header").to.be.undefined;
+				expect(forwarded.headers.cookie, what + ": not the admin's cookie").to.be.undefined;
+				expect(JSON.stringify(forwarded.headers), what + ": not the admin's token").to.not.contain(admin.token);
+			}
+
+			it("Should list images as the portal, not as the admin.", async function () {
+				stub.body = [];
+				const response = await request(app).get("/portal/at/docker/images").set(callerHeaders);
+				expect(response.status).to.equal(200);
+				expectForwardedAsPortal("list");
+			});
+
+			it("Should start a build as the portal, not as the admin.", async function () {
+				stub.stream = ["Step 1/1 : FROM scratch\n"];
+				const build = { tag: "grader", remote: "https://example.com/grader.git", file: "Dockerfile" };
+				const response = await postBuild(callerHeaders, build);
+				expect(response.status).to.equal(200);
+				expectForwardedAsPortal("build");
+				expect(JSON.parse(stub.onlyRequest().body), "the build request itself is unchanged").to.deep.equal(build);
+			});
+
+			it("Should delete an image as the portal, not as the admin.", async function () {
+				stub.body = { deleted: true };
+				const response = await request(app).delete("/portal/at/docker/image/d0-latest").set(callerHeaders);
+				expect(response.status).to.equal(200);
+				expectForwardedAsPortal("delete");
+			});
 		});
 
 		it("Should pass the image list through for an admin.", async function () {
 			stub.body = [{ Id: "sha256:abc", RepoTags: ["d0:latest"] }];
 
-			const response = await request(app).get("/portal/at/docker/images").set({ user: TestHarness.ADMIN1.github });
+			const response = await request(app).get("/portal/at/docker/images").set(admin);
 			Log.test("admin list -> " + response.status + "; body: " + JSON.stringify(response.body));
 
 			expect(response.status).to.equal(200);
@@ -228,7 +339,7 @@ describe("AutoTest Routes", function () {
 		it("Should report a failure from the AutoTest service rather than a bad image list.", async function () {
 			stub.status = 500;
 
-			const response = await request(app).get("/portal/at/docker/images").set({ user: TestHarness.ADMIN1.github });
+			const response = await request(app).get("/portal/at/docker/images").set(admin);
 			Log.test("failing service -> " + response.status);
 
 			expect(response.status).to.equal(500);
@@ -240,10 +351,10 @@ describe("AutoTest Routes", function () {
 		 * the browser as it arrives. supertest buffers the body as JSON by default, so the raw text
 		 * is collected here instead.
 		 */
-		function postBuild(user: string, body: any): request.Test {
+		function postBuild(headers: { [name: string]: string }, body: any): request.Test {
 			return request(app)
 				.post("/portal/at/docker/image")
-				.set({ user: user })
+				.set(headers)
 				.send(body)
 				.buffer(true)
 				.parse((res: any, callback: any) => {
@@ -256,7 +367,7 @@ describe("AutoTest Routes", function () {
 		}
 
 		it("Should refuse to build a Docker image for a student.", async function () {
-			const response = await postBuild(TestHarness.USER1.github, { tag: "grader", remote: "https://example.com/grader.git" });
+			const response = await postBuild(student, { tag: "grader", remote: "https://example.com/grader.git" });
 			Log.test("student build -> " + response.status);
 
 			expect(response.status).to.equal(401);
@@ -270,7 +381,7 @@ describe("AutoTest Routes", function () {
 			stub.stream = ["Step 1/3 : FROM node:20\n", "Step 2/3 : COPY . .\n", "Successfully tagged grader:latest\n"];
 			const build = { tag: "grader", remote: "https://example.com/grader.git", file: "Dockerfile" };
 
-			const response = await postBuild(TestHarness.ADMIN1.github, build);
+			const response = await postBuild(admin, build);
 			Log.test("admin build -> " + response.status + "; body: " + JSON.stringify(response.body));
 
 			expect(response.status).to.equal(200);
@@ -289,7 +400,7 @@ describe("AutoTest Routes", function () {
 			stub.status = 500;
 			stub.stream = ["ERROR: Dockerfile not found\n"];
 
-			const response = await postBuild(TestHarness.ADMIN1.github, { tag: "grader", remote: "https://example.com/grader.git" });
+			const response = await postBuild(admin, { tag: "grader", remote: "https://example.com/grader.git" });
 			Log.test("failed build -> " + response.status + "; body: " + JSON.stringify(response.body));
 
 			expect(response.body, "the admin sees why").to.contain("Dockerfile not found");
@@ -297,7 +408,7 @@ describe("AutoTest Routes", function () {
 		}).timeout(TIMEOUT);
 
 		it("Should refuse to delete a Docker image for a student.", async function () {
-			const response = await request(app).delete("/portal/at/docker/image/d0-latest").set({ user: TestHarness.USER1.github });
+			const response = await request(app).delete("/portal/at/docker/image/d0-latest").set(student);
 			Log.test("student delete -> " + response.status);
 
 			expect(response.status).to.equal(401);
@@ -307,7 +418,7 @@ describe("AutoTest Routes", function () {
 		it("Should forward an image deletion for an admin.", async function () {
 			stub.body = { deleted: true };
 
-			const response = await request(app).delete("/portal/at/docker/image/d0-latest").set({ user: TestHarness.ADMIN1.github });
+			const response = await request(app).delete("/portal/at/docker/image/d0-latest").set(admin);
 			Log.test("admin delete -> " + response.status + "; body: " + JSON.stringify(response.body));
 
 			expect(response.status).to.equal(200);
@@ -320,7 +431,7 @@ describe("AutoTest Routes", function () {
 			stub.status = 404;
 			stub.body = { message: "no such image" };
 
-			const response = await request(app).delete("/portal/at/docker/image/nosuchtag").set({ user: TestHarness.ADMIN1.github });
+			const response = await request(app).delete("/portal/at/docker/image/nosuchtag").set(admin);
 			Log.test("failed delete -> " + response.status + "; body: " + JSON.stringify(response.body));
 
 			expect(response.status).to.equal(404);
@@ -974,7 +1085,11 @@ describe("AutoTest Routes", function () {
 	});
 
 	describe("Grading Image Docker Tasks (Portal side)", function () {
-		// NOTE: these only test the Portal side of the grading image endpoints.
+		// NOTE: who may call these routes is covered above ("who may use the image routes"), where
+		// a stub stands in for AutoTest. What is left here is the case with nothing listening at
+		// all, which that stub cannot produce.
+		//
+		// These only test the Portal side of the grading image endpoints.
 		// This is because AutoTest is not actually running here. Validating that
 		// the endpoints are working correctly should be tested more completely
 		// on the AutoTest side. This is specifically why success conditions are
@@ -983,48 +1098,12 @@ describe("AutoTest Routes", function () {
 		describe("GET /portal/at/docker/images", function () {
 			const url = "/portal/at/docker/images";
 
-			it("Should respond 401 if user is not an admin.", async function () {
-				let res: any;
-
-				try {
-					res = await request(app).get(url).set("user", TestHarness.REALUSER1.github);
-				} catch (err) {
-					res = err;
-				} finally {
-					expect(res).to.haveOwnProperty("status");
-					expect(res.status).to.equal(401);
-				}
-			});
-			it("Should respond 400 if the user is not in the request header.", async function () {
-				let res: any;
-
-				try {
-					res = await request(app).get(url);
-				} catch (err) {
-					res = err;
-				} finally {
-					expect(res).to.haveOwnProperty("status");
-					expect(res.status).to.equal(400);
-				}
-			});
-			it("Should respond 400 if the user is not a GitHub person.", async function () {
-				let res: any;
-
-				try {
-					res = await request(app).get(url).set("user", "fakeUser123");
-				} catch (err) {
-					res = err;
-				} finally {
-					expect(res).to.haveOwnProperty("status");
-					expect(res.status).to.equal(400);
-				}
-			});
 			it("Should respond 500 if forwarding the request to AutoTest fails.", async function () {
 				this.timeout(15000);
 				let res: any;
 
 				try {
-					res = await request(app).get(url).set("user", TestHarness.ADMIN1.github);
+					res = await request(app).get(url).set({ user: TestHarness.ADMIN1.id, token: TestHarness.REALTOKEN });
 				} catch (err) {
 					res = err;
 				} finally {
@@ -1040,52 +1119,12 @@ describe("AutoTest Routes", function () {
 			const url = "/portal/at/docker/image";
 			const body = {};
 
-			it("Should respond 401 if user is not an admin.", async function () {
-				let res: any;
-
-				try {
-					// Possibly NOT working as REALUSER1 is actually a fake user but test is still passing
-					res = await request(app).post(url).set("user", TestHarness.REALUSER1.github).send(body);
-				} catch (err) {
-					res = err;
-				} finally {
-					expect(res).to.haveOwnProperty("status");
-					expect(res.status).to.equal(401);
-				}
-			});
-
-			it("Should respond 400 if the user is not in the request header.", async function () {
-				let res: any;
-
-				try {
-					res = await request(app).post(url).send(body);
-				} catch (err) {
-					res = err;
-				} finally {
-					expect(res).to.haveOwnProperty("status");
-					expect(res.status).to.equal(400);
-				}
-			});
-
-			it("Should respond 400 if the user is not a GitHub person.", async function () {
-				let res: any;
-
-				try {
-					res = await request(app).post(url).set("user", "fakeUser123").send(body);
-				} catch (err) {
-					res = err;
-				} finally {
-					expect(res).to.haveOwnProperty("status");
-					expect(res.status).to.equal(400);
-				}
-			});
-
 			it("Should respond 500 if forwarding the request to AutoTest fails.", async function () {
 				this.timeout(15000);
 				let res: any;
 
 				try {
-					res = await request(app).post(url).set("user", TestHarness.ADMIN1.github).send(body);
+					res = await request(app).post(url).set({ user: TestHarness.ADMIN1.id, token: TestHarness.REALTOKEN }).send(body);
 				} catch (err) {
 					res = err;
 				} finally {
@@ -1113,7 +1152,7 @@ describe("AutoTest Routes", function () {
 				try {
 					const validBody = {
 						remote: "https://github.com/minidocks/base.git",
-						tag: "tagname",
+						tag: "grader",
 						file: "Dockerfile",
 					};
 
@@ -1131,7 +1170,7 @@ describe("AutoTest Routes", function () {
 
 					res = await request(app)
 						.post(url)
-						.set("user", TestHarness.ADMIN1.github)
+						.set({ user: TestHarness.ADMIN1.id, token: TestHarness.REALTOKEN })
 						.set("connection", "keep-alive")
 						.parse(myParser)
 						.send(validBody);
@@ -1141,7 +1180,7 @@ describe("AutoTest Routes", function () {
 					Log.test("Response code: " + res.status);
 					const finalBody = res.body;
 					expect(res.status).to.equal(200);
-					expect(finalBody.indexOf("Successfully tagged tagname:latest")).to.be.greaterThan(0);
+					expect(finalBody.indexOf("Successfully tagged grader:latest")).to.be.greaterThan(0);
 				}
 			});
 		});

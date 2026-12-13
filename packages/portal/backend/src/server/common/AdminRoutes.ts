@@ -170,7 +170,7 @@ export default class AdminRoutes implements IREST {
 	 * @param res
 	 * @param next
 	 */
-	private static async isAdmin(req: ClassyRequest, res: FastifyReply): Promise<void> {
+	public static async isAdmin(req: ClassyRequest, res: FastifyReply): Promise<void> {
 		const auth = RouteUtil.processAuth(req);
 		if (auth === null || typeof auth.user === "undefined" || typeof auth.token === "undefined") {
 			Log.warn("AdminRoutes::isAdmin(..) - undefined user or token; user not admin.");

@@ -104,9 +104,12 @@ export default class AutoTestServer {
 			this.rest.post("/githubWebhook", AutoTestRouteHandler.postGithubHook);
 
 			// AutoTest image creation / listing / removal endpoints
-			this.rest.get("/docker/images", AutoTestRouteHandler.getDockerImages);
-			this.rest.delete("/docker/image/:tag", AutoTestRouteHandler.removeDockerImage);
-			this.rest.post("/docker/image", AutoTestRouteHandler.postDockerImage);
+			// NOTE: these drive the host's Docker daemon, so they are for the portal only, and the
+			// portal says who it is with the shared secret.
+			const portalOnly = { preHandler: AutoTestRouteHandler.requireSecret };
+			this.rest.get("/docker/images", portalOnly, AutoTestRouteHandler.getDockerImages);
+			this.rest.delete("/docker/image/:tag", portalOnly, AutoTestRouteHandler.removeDockerImage);
+			this.rest.post("/docker/image", portalOnly, AutoTestRouteHandler.postDockerImage);
 
 			// routes are not registered until this resolves; getServer() would otherwise 404
 			await this.rest.ready();
