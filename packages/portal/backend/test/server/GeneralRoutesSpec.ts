@@ -51,6 +51,10 @@ describe("General Routes", function () {
 		fName = STUDENTRESOURCEPATH + "file.json";
 		Log.test("GeneralRoutes::before - Creating file: " + fName);
 		fs.outputJsonSync(fName, { for: "student" });
+		// TESTID is a run of a commit in REPONAME1, which USER1 is on (and USER3 is not)
+		await DatabaseController.getInstance().writeResult(
+			TestHarness.createResult(TestHarness.DELIVID0, TestHarness.REPONAME1, [TestHarness.USER1.id], 50, "TESTID")
+		);
 
 		// NOTE: need to start up server WITHOUT HTTPS for testing or strange errors crop up
 		DatabaseController.getInstance(); // just get this done at the start
@@ -340,7 +344,8 @@ describe("General Routes", function () {
 
 		let response = null;
 		let body: Payload;
-		const url = "/portal/resource/INVALIDID/student/NONEXISTENT/FILE.txt";
+		// a run of USER1's own repository (see before), so what is missing is the file
+		const url = "/portal/resource/TESTID/student/NONEXISTENT/FILE.txt";
 		try {
 			Log.test("Making request");
 			response = await request(app).get(url).set("user", auth.personId).set("token", auth.token);
@@ -359,7 +364,7 @@ describe("General Routes", function () {
 		expect(response.text).to.contain("Report not found");
 		expect(response.text).to.contain("archived");
 		expect(response.text).to.contain("fresh report");
-		expect(response.text).to.contain("/INVALIDID/student/NONEXISTENT/FILE.txt");
+		expect(response.text).to.contain("/TESTID/student/NONEXISTENT/FILE.txt");
 		expect(response.text).to.not.contain("ENOENT");
 		expect(response.text).to.not.contain(Config.getInstance().getProp(ConfigKey.persistDir));
 	});
@@ -395,6 +400,26 @@ describe("General Routes", function () {
 		expect(response.headers["transfer-encoding"], "resource file was not streamed").to.equal("chunked");
 		// the frontend fetches these from the browser, so the CORS header has to survive the pipe
 		expect(response.headers["access-control-allow-origin"]).to.equal("*");
+	});
+
+	it("Students should not be able to get the student resources of another repository's run.", async function () {
+		// TESTID graded a commit of REPONAME1 (see before); USER3 is a student on another team
+		await DatabaseController.getInstance().writeAuth({ personId: TestHarness.USER3.id, token: "user3token" });
+
+		const url = "/portal/resource/TESTID/student/file.json";
+		const response = await request(app).get(url).set("user", TestHarness.USER3.id).set("token", "user3token");
+		expect(response.status).to.equal(401);
+	});
+
+	it("Admins should be able to get the student resources of any run.", async function () {
+		// ADMIN1 is on no team, so this is allowed by role, not by ownership
+		const auth = await DatabaseController.getInstance().getAuth(TestHarness.ADMIN1.id);
+		const response = await request(app)
+			.get("/portal/resource/TESTID/student/file.json")
+			.set("user", auth.personId)
+			.set("token", auth.token);
+		expect(response.status).to.equal(200);
+		expect(JSON.parse(response.text).for).to.equal("student");
 	});
 
 	it("Student should be able to get get a student resource directory.", async function () {

@@ -1041,6 +1041,15 @@ export class DatabaseController {
 		return null;
 	}
 
+	/**
+	 * Whether a commit has been graded for any of these repositories.
+	 */
+	public async hasResultForCommit(commitSHA: string, repoIds: string[]): Promise<boolean> {
+		const query = { commitSHA: commitSHA, repoId: { $in: repoIds } };
+		const found = await this.readRecords(this.RESULTCOLL, QueryKind.FAST, false, query, undefined, { projection: { repoId: 1 }, limit: 1 });
+		return found.length > 0;
+	}
+
 	private async deleteRecord(colName: string, query: {}): Promise<boolean> {
 		Log.trace("DatabaseController::deleteRecord( " + colName + ", " + JSON.stringify(query) + " ) - start");
 		try {

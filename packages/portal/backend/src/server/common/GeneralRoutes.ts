@@ -378,9 +378,9 @@ export default class GeneralRoutes implements IREST {
 					: await new AuthController().personPrivileged(await new PersonController().getPerson(identity.actedAs));
 
 			if (/\/student(\/|$)/.test(path)) {
-				Log.trace("GeneralRoutes::performGetResource( .., " + path + " ) - student resource; is valid");
-				// works for everyone (performGetCredentials would have thrown exception if not a valid user)
-				proceed = true;
+				// staff read every run's student output; a student only that of runs of their own repositories
+				proceed = priv.isAdmin === true || priv.isStaff === true || (await GeneralRoutes.isOwnRun(identity.user, path));
+				Log.trace("GeneralRoutes::performGetResource( .., " + path + " ) - student resource; is valid: " + proceed);
 			} else if (/\/admin(\/|$)/.test(path)) {
 				// works for admin only
 				if (priv.isAdmin === true) {
@@ -410,6 +410,21 @@ export default class GeneralRoutes implements IREST {
 		// Log.info("GeneralRoutes::performGetResource( .. ) - valid request; passing through to: " + uri);
 		// if resource does not exist, request should return 404
 		return proceed;
+	}
+
+	/**
+	 * Whether the run in a resource path graded a commit of one of the person's repositories. A run
+	 * directory is named for that commit first (<sha>-<delivId>, then the ref when there is one), and
+	 * a commit SHA has no dash in it.
+	 */
+	private static async isOwnRun(personId: string, path: string): Promise<boolean> {
+		const sha = path.split("/")[1].split("-")[0];
+		const person = await new PersonController().getPerson(personId);
+		const repos = await new RepositoryController().getReposForPerson(person);
+		return DatabaseController.getInstance().hasResultForCommit(
+			sha,
+			repos.map((repo) => repo.id)
+		);
 	}
 
 	public static async getRepos(req: ClassyRequest, res: FastifyReply): Promise<void> {
