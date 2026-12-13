@@ -8,7 +8,7 @@
 # - At deploy-time, all services have access to the values in the .env file; however, they are only accessible to the
 #   running service if the env_file directive is specified. If you only need to pass a subset of the env vars, use the
 #   environment directive and list only the var keys you need.
-# - As configured, only ports 80 and 443 are seen by the host; all other ports listed (with the expose directive) are
+# - As configured, only ports 80 and 443 are reachable from the network; all other ports listed (with the expose directive) are
 #   only accessible to linked services (i.e. those listed in the depends_on directive). If a service should be publicly
 #   accessible, consider listing it in the proxy service instead of opening additional ports on the host.
 # - In general, services should be started as non-root users. Here, we launch services as the classy user (configured on
@@ -44,8 +44,9 @@ services:
         environment:
           - MONGO_INITDB_ROOT_USERNAME
           - MONGO_INITDB_ROOT_PASSWORD
+        # loopback only: reachable from the host (e.g., through an SSH tunnel), not from the network
         ports:
-            - "27017:27017"
+            - "127.0.0.1:27017:27017"
         image: mongo:5.0.14
         restart: always
         user: "${UID}"
