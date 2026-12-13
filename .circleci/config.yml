@@ -282,8 +282,16 @@ jobs:
           command: |
             set -x
             MONGO_USER=$(grep -m 1 "^MONGO_INITDB_ROOT_USERNAME=" .env | cut -d= -f2-)
-            MONGO_PASS=$(grep -m 1 "^MONGO_INITDB_ROOT_PASSWORD=" .env | cut -d= -f2-)
+            # The services refuse to start while a secret still has its .env.sample value
+            # (common/Secrets), and this stack only has to serve, so the ones nothing here
+            # depends on get a fresh random value for the run. Later lines in .env win.
+            MONGO_PASS=$(openssl rand -hex 32)
             {
+              echo "MONGO_INITDB_ROOT_PASSWORD=${MONGO_PASS}"
+              echo "AUTOTEST_SECRET=$(openssl rand -hex 32)"
+              echo "GH_CLIENT_SECRET=$(openssl rand -hex 32)"
+              echo "GH_DOCKER_TOKEN=$(openssl rand -hex 32)"
+              echo "CLASSLIST_PASSWORD=$(openssl rand -hex 32)"
               echo "DB_URL=mongodb://${MONGO_USER}:${MONGO_PASS}@db:27017/?authMechanism=DEFAULT"
               echo "AUTOTEST_URL=http://autotest"
               echo "BACKEND_URL=https://portal"
