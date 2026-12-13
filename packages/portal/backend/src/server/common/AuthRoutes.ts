@@ -110,7 +110,7 @@ export class AuthRoutes implements IREST {
 		Log.trace("AuthRoutes::getCredentials(..) - start");
 		const user = req.headers.user;
 		const token = req.headers.token;
-		Log.trace("AuthRoutes::getCredentials(..) - user: " + user + "; token: " + token);
+		Log.trace("AuthRoutes::getCredentials(..) - user: " + user); // never the token: it is the session credential
 
 		let payload: AuthTransportPayload;
 		try {
@@ -199,7 +199,7 @@ export class AuthRoutes implements IREST {
 			if (cookie !== null) {
 				// this is tricky; need to redirect to the client with a cookie being set on the connection
 				res.header("Set-Cookie", cookie);
-				Log.trace("AuthRoutes::authCallback(..) - /authCallback - redirect homepage; cookie: " + cookie);
+				Log.trace("AuthRoutes::authCallback(..) - /authCallback - redirect homepage; cookie set");
 			} else {
 				Log.trace("AuthRoutes::authCallback(..) - /authCallback - redirect invalid credentials");
 			}
@@ -250,7 +250,8 @@ export class AuthRoutes implements IREST {
 			scopes: [""],
 		};
 
-		Log.trace("AuthRoutes::performAuthCallback(..) - /authCallback - setup: " + JSON.stringify(opts));
+		// not the options themselves: they hold the OAuth client secret
+		Log.trace("AuthRoutes::performAuthCallback(..) - /authCallback - setup; clientId: " + opts.clientId);
 
 		const githubAuth = new ClientOAuth2(opts);
 		let token: string | null;
@@ -344,7 +345,7 @@ export class AuthRoutes implements IREST {
 			// make, but still sent when someone follows a link here, e.g., from a GitHub comment to their run
 			// output (Strict would drop it then). Not HttpOnly: the frontend reads it (App.validateCredentials).
 			const cookie = "token=" + token + "__" + person.id + "; Secure; SameSite=Lax"; // Firefox does not like multiple tokens (line above)
-			Log.trace("AuthRoutes::performAuthCallback(..) - /authCallback - redirect homepage; cookie: " + cookie);
+			Log.trace("AuthRoutes::performAuthCallback(..) - /authCallback - redirect homepage for: " + person.id);
 			return {
 				cookie: cookie,
 				hostname: feUrl,

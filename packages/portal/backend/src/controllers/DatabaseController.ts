@@ -616,8 +616,8 @@ export class DatabaseController {
 	}
 
 	public async updateRecord(colName: string, query: {}, record: {}): Promise<boolean> {
+		// NOTE: the record itself is not logged; auth records hold session tokens
 		Log.trace("DatabaseController::updateRecord( " + colName + ", ...) - start");
-		Log.trace("DatabaseController::updateRecord(..) - colName: " + colName + "; record: " + JSON.stringify(record));
 		try {
 			const collection = await this.getCollection(colName, QueryKind.WRITE);
 			const copy = Object.assign({}, record);

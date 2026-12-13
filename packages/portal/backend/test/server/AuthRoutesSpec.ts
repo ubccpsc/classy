@@ -6,7 +6,7 @@ import BackendServer from "@backend/server/BackendServer";
 import { PersonKind } from "@backend/Types";
 import Config, { ConfigKey } from "@common/Config";
 
-import Log from "@common/Log";
+import Log, { LogLevel } from "@common/Log";
 import { TestHarness } from "@common/TestHarness";
 import { AuthTransportPayload } from "@common/types/PortalTypes";
 import type * as http from "http";
@@ -97,6 +97,36 @@ describe("Auth Routes", function () {
 		for (const response of [preflight, read]) {
 			expect(response.headers["access-control-allow-origin"]).to.be.undefined;
 		}
+	});
+
+	/**
+	 * Everything logged while `action` runs, with logging at its most detailed.
+	 */
+	async function logged(action: () => Promise<unknown>): Promise<string> {
+		const level = Log.Level;
+		// biome-ignore lint/suspicious/noConsole: console is where Log writes, so it is what is captured
+		const original = console.log;
+		const lines: string[] = [];
+		Log.Level = LogLevel.TRACE;
+		console.log = (...parts: any[]): void => {
+			lines.push(parts.join(" "));
+		};
+		try {
+			await action();
+		} finally {
+			console.log = original;
+			Log.Level = level;
+		}
+		return lines.join("\n");
+	}
+
+	it("Should not write a caller's session token to the log.", async function () {
+		const output = await logged(() =>
+			request(app).get("/portal/getCredentials").set({ user: TestHarness.USER1.id, token: "a-session-token-to-keep-private" })
+		);
+
+		expect(output, "setup: the request was logged").to.contain("AuthRoutes::getCredentials");
+		expect(output).to.not.contain("a-session-token-to-keep-private");
 	});
 
 	it("Should be able to get some credentials for an admin.", async function () {
@@ -290,6 +320,16 @@ describe("Auth Routes", function () {
 			const auth = await dc.getAuth(TestHarness.USER1.id);
 			expect(auth, "an Auth record must be written").to.not.be.null;
 			expect(auth.token).to.equal(stub.accessToken);
+		});
+
+		it("Should not write the new session's token, or the OAuth client secret, to the log.", async function () {
+			stub.login = TestHarness.USER1.github;
+
+			const output = await logged(() => request(app).get("/authCallback?code=someOAuthCode").set({ host: "localhost:3000" }));
+
+			expect(output, "setup: the login was logged").to.contain("AuthRoutes::performAuthCallback");
+			expect(output).to.not.contain(stub.accessToken);
+			expect(output).to.not.contain(Config.getInstance().getProp(ConfigKey.githubClientSecret));
 		});
 
 		it("Should set a session cookie that is sent over HTTPS only, and not with other sites' requests.", async function () {
