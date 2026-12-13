@@ -8,6 +8,7 @@ import { exec } from "child_process";
 import * as crypto from "crypto";
 import * as Docker from "dockerode";
 import * as fs from "fs-extra";
+import { Writable } from "stream";
 import { promisify } from "util";
 import { GitHubUrls } from "../github/GitHubUrls";
 
@@ -36,6 +37,61 @@ export class GradingJob {
 		if (typeof value !== "string" || GradingJob.SAFE_SEGMENT.test(value) === false) {
 			throw new Error("GradingJob::<init> - invalid " + what + ": " + JSON.stringify(String(value).substring(0, 80)));
 		}
+	}
+
+	// What one grading run may use. A container already gets one core and a time limit (see run());
+	// these bound the rest, so that one submission cannot exhaust the host, which also runs the
+	// portal and the database. Fixed for every deliverable for now.
+	/** Max Memory, including swap.
+	 * #GB * MB * KB * B
+	 * */
+	public static readonly MAX_MEMORY_BYTES = 2 * 1024 * 1024 * 1024;
+	/** Processes and threads (a JVM starts dozens of threads on its own). */
+	public static readonly MAX_PIDS = 512;
+	/** How much of the container's stdout and stderr is kept in staff/stdio.txt.
+	 * #MB * KB * B */
+	public static readonly MAX_STDIO_BYTES = 10 * 1024 * 1024;
+	/** The files a run may leave in its output directory; a run that leaves more is refused.
+	 * #MB * KB * B */
+	public static readonly MAX_OUTPUT_BYTES = 100 * 1024 * 1024;
+
+	/**
+	 * A file that keeps the first `limit` bytes written to it and drops the rest, saying so once.
+	 * What is dropped is still consumed, so the writer (a container's output) is never held up.
+	 */
+	public static cappedFile(path: string, limit: number): Writable {
+		const file = fs.createWriteStream(path);
+		let kept = 0;
+		let truncated = false;
+		return new Writable({
+			write(chunk: Buffer, _encoding, done) {
+				const room = limit - kept;
+				if (chunk.length <= room) {
+					kept += chunk.length;
+					file.write(chunk, () => done());
+				} else if (truncated === false) {
+					truncated = true;
+					kept = limit;
+					file.write(chunk.subarray(0, room));
+					file.write("\n[output truncated after the first " + limit + " bytes]\n", () => done());
+				} else {
+					done();
+				}
+			},
+			final(done) {
+				file.end(done);
+			},
+		});
+	}
+
+	/** The total size of the files under a directory, not following links. */
+	private static async sizeOf(dir: string): Promise<number> {
+		let total = 0;
+		for (const name of await fs.readdir(dir)) {
+			const stats = await fs.lstat(dir + "/" + name);
+			total += stats.isDirectory() ? await GradingJob.sizeOf(dir + "/" + name) : stats.size;
+		}
+		return total;
 	}
 
 	public constructor(containerInput: ContainerInput) {
@@ -157,6 +213,9 @@ export class GradingJob {
 				Binds: [`${hostDir}/assn:/assn`, `${hostDir}:/output`],
 				ExtraHosts: [Config.getInstance().getProp(ConfigKey.hostsAllow)],
 				NetworkMode: "grading_net",
+				Memory: GradingJob.MAX_MEMORY_BYTES,
+				MemorySwap: GradingJob.MAX_MEMORY_BYTES, // the total of memory and swap, so: no swap on top
+				PidsLimit: GradingJob.MAX_PIDS,
 			},
 		});
 		Log.trace("GradingJob::run() - created: " + this.id);
@@ -165,7 +224,7 @@ export class GradingJob {
 		Log.trace("GradingJob::run() - updated: " + this.id);
 		const maxExecTime = this.input.containerConfig.maxExecTime;
 
-		const stdio = fs.createWriteStream(this.path + "/staff/stdio.txt");
+		const stdio = GradingJob.cappedFile(this.path + "/staff/stdio.txt", GradingJob.MAX_STDIO_BYTES);
 		const stream = await container.attach({ stream: true, stdout: true, stderr: true });
 		container.modem.demuxStream(stream, stdio, stdio);
 
@@ -175,6 +234,26 @@ export class GradingJob {
 		// NOTE: at this point, out just contains default values
 		const out = this.record.output;
 		out.timestamp = Date.now(); // update TS to when job actually finished
+
+		// The clone is not output (and is removed below); everything else the container left is.
+		let outputBytes = 0;
+		for (const dir of ["staff", "student", "admin"]) {
+			if ((await fs.pathExists(this.path + "/" + dir)) === true) {
+				outputBytes += await GradingJob.sizeOf(this.path + "/" + dir);
+			}
+		}
+		const tooMuchOutput = outputBytes > GradingJob.MAX_OUTPUT_BYTES;
+		if (tooMuchOutput === true) {
+			// nothing the run wrote is kept or believed, its report included; only the container's
+			// log stays, which is already capped, so staff can see what happened
+			Log.warn("GradingJob::run() - too much output; id: " + this.id + "; bytes: " + outputBytes);
+			await Promise.all([fs.emptyDir(this.path + "/student"), fs.emptyDir(this.path + "/admin")]);
+			for (const name of await fs.readdir(this.path + "/staff")) {
+				if (name !== "stdio.txt") {
+					await fs.remove(this.path + "/staff/" + name);
+				}
+			}
+		}
 
 		let reportRead = false;
 		try {
@@ -188,7 +267,19 @@ export class GradingJob {
 			Log.warn("GradingJob::run() - Problem reading report: " + err.message);
 		}
 
-		if (exitCode === -10) {
+		if (tooMuchOutput === true) {
+			const limitMB = GradingJob.MAX_OUTPUT_BYTES / (1024 * 1024);
+			out.report.feedback =
+				"Grading **`#" +
+				this.input.target.delivId +
+				"`** produced too much output (more than " +
+				limitMB +
+				" MB of files), so it was not graded.";
+			out.report.result = ContainerState.FAIL;
+
+			out.state = ContainerState.FAIL;
+			out.postbackOnComplete = true; // always say why there is no grade
+		} else if (exitCode === -10) {
 			const msg = "Container failed for `" + this.input.target.delivId + "`.";
 			out.report.feedback = msg;
 			out.report.result = ContainerState.FAIL;

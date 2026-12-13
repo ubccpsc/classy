@@ -493,5 +493,72 @@ describe("GradingJob", function () {
 
 			expect(await fs.pathExists(job.path + "/assn"), "the clone must not be left behind").to.be.false;
 		});
+
+		it("Should limit the memory and the number of processes a container may use.", async function () {
+			const job = await jobWith(goodReport);
+			created.push(job.path);
+			let options: any = null;
+			const docker = {
+				createContainer: async (opts: any): Promise<any> => {
+					options = opts;
+					return new FakeContainer(0);
+				},
+			};
+
+			await job.run(docker as any);
+
+			expect(options.HostConfig.Memory).to.equal(2 * 1024 * 1024 * 1024);
+			// swap counts against the same limit, or the memory limit only moves the problem to disk
+			expect(options.HostConfig.MemorySwap).to.equal(options.HostConfig.Memory);
+			expect(options.HostConfig.PidsLimit).to.equal(512);
+		});
+
+		it("Should refuse a run that leaves too much output on disk.", async function () {
+			const job = await jobWith(goodReport);
+			created.push(job.path);
+			await fs.mkdirp(job.path + "/student");
+			// a sparse file: over the limit in size without writing that much in a test
+			await fs.writeFile(job.path + "/student/big.bin", "");
+			await fs.truncate(job.path + "/student/big.bin", GradingJob.MAX_OUTPUT_BYTES + 1);
+
+			const result = await job.run(dockerReturning(new FakeContainer(0)) as any);
+
+			expect(result.output.state).to.equal(ContainerState.FAIL);
+			expect(result.output.report.feedback).to.contain("too much output");
+			expect(result.output.report.scoreOverall, "the oversized run's own report must not count").to.equal(0);
+			expect(result.output.postbackOnComplete, "the student must be told").to.be.true;
+			expect(await fs.pathExists(job.path + "/student/big.bin"), "the output must not be kept").to.be.false;
+			expect(await fs.pathExists(job.path + "/staff/stdio.txt"), "the container log stays for staff").to.be.true;
+		});
+	});
+
+	describe("#cappedFile", function () {
+		const file = Config.getInstance().getProp(ConfigKey.persistDir) + "/cappedFileSpec.txt";
+
+		afterEach(async function () {
+			await fs.remove(file);
+		});
+
+		async function written(chunks: string[], limit: number): Promise<string> {
+			const out = GradingJob.cappedFile(file, limit);
+			for (const chunk of chunks) {
+				out.write(chunk);
+			}
+			await new Promise<void>((resolve) => out.end(resolve));
+			return fs.readFile(file, "utf8");
+		}
+
+		it("Should keep everything when the output is under the limit.", async function () {
+			expect(await written(["abc", "def"], 10)).to.equal("abcdef");
+		});
+
+		it("Should keep the start of the output, drop the rest, and say so once.", async function () {
+			const content = await written(["abcdef", "ghijkl", "mnopqr"], 10);
+
+			expect(content.startsWith("abcdefghij")).to.be.true;
+			expect(content).to.not.contain("kl");
+			expect(content).to.not.contain("mnopqr");
+			expect(content.split("output truncated").length, "one notice").to.equal(2);
+		});
 	});
 });
