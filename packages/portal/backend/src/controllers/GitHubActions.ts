@@ -2716,11 +2716,16 @@ export class GitHubActions implements IGitHubActions {
 				}
 			}
 
-			if (typeof (results as any).message !== "undefined" && (results as any).message === "Bad credentials") {
-				// This is an odd place for this check, but seems like
-				// a good canary for uncovering credential problems
-				Log.error("GitHubActions::handlePagination(..) - Bad Credentials encountered");
-				Log.error("GitHubActions::handlePagination(..) - .env GH_BOT_TOKEN is incorrect"); // probably
+			if (Array.isArray(results) === false) {
+				// GitHub reports a failure (e.g., 404 for a missing repo) as an object rather than a list;
+				// every caller iterates the result, so hand back an empty list instead
+				const message = (results as any)?.message;
+				Log.error("GitHubActions::handlePagination(..) - not a list for " + uri + "; message: " + message);
+				if (message === "Bad credentials") {
+					// a good canary for uncovering credential problems
+					Log.error("GitHubActions::handlePagination(..) - Bad Credentials encountered");
+					Log.error("GitHubActions::handlePagination(..) - .env GH_BOT_TOKEN is incorrect"); // probably
+				}
 				return [];
 			}
 

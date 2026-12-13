@@ -55,4 +55,10 @@ describe("GitHubActions response handling", function () {
 		expect(caught.message).to.contain("text/html");
 		expect(caught.fatal, "every other call will get the same page, so the run should stop").to.be.true;
 	});
+
+	it("Should list no issues, rather than throw, for a repo that is not there", async function () {
+		// GitHub answers a list request for a missing repo with an error object, not a list
+		const gha = answering(404, "application/json; charset=utf-8", '{"message":"Not Found"}');
+		expect(await gha.listIssues("missingRepo")).to.deep.equal([]);
+	});
 });

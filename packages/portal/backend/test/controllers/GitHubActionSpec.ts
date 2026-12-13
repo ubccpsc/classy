@@ -535,10 +535,19 @@ describe("GitHubActions", () => {
 		expect(made, "issue created").to.be.a("string");
 		expect(made).to.contain(REPONAME);
 
-		const after = await gh.listIssues(REPONAME);
-		expect(after).to.have.length(before.length + 1);
+		// GitHub's issue list can lag a moment behind a create (CI once listed nothing straight after a
+		// successful create), so give it up to ~10s; the logged wait shows whether that is still happening
+		let after = await gh.listIssues(REPONAME);
+		let waited = 0;
+		while (after.find((i) => i.title === title) === undefined && waited < 10) {
+			await Util.delay(1000);
+			waited++;
+			after = await gh.listIssues(REPONAME);
+		}
+		Log.test("listIssues showed the new issue after waiting " + waited + "s");
 		const issue = after.find((i) => i.title === title);
 		expect(issue, "new issue listed").to.not.be.undefined;
+		expect(after).to.have.length(before.length + 1);
 		expect(issue.state).to.equal("open");
 		expect(issue.number).to.be.greaterThan(0);
 		expect(issue.url).to.equal(made);
