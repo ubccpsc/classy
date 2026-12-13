@@ -4,6 +4,7 @@
 
 import Config from "@common/Config";
 import Log from "@common/Log";
+import { Secrets } from "@common/Secrets";
 
 import BackendServer from "./server/BackendServer";
 
@@ -17,6 +18,13 @@ export class BackendDaemon {
 
 	public async start(): Promise<boolean> {
 		Log.info("BackendDaemon::start() - start");
+
+		// placeholder or guessable secrets (.env.sample's values, a short AUTOTEST_SECRET) are not run with
+		const problems = Secrets.configProblems();
+		if (problems.length > 0) {
+			Log.error("BackendDaemon::start() - refusing to start; fix these in .env: " + problems.join("; "));
+			return false;
+		}
 
 		// handle any config changes (specifically dev vs prod)
 		if (this.server === null) {

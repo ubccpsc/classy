@@ -563,6 +563,18 @@ describe("AutoTest Routes", function () {
 		expect(body?.failure).to.not.be.undefined;
 	});
 
+	it("Should refuse every caller when no AutoTest secret is configured.", async function () {
+		const config = Config.getInstance();
+		const secret = config.getProp(ConfigKey.autotestSecret);
+		try {
+			config.setProp(ConfigKey.autotestSecret, ""); // AUTOTEST_SECRET= in .env
+			const response = await request(app).get("/portal/at").set("token", "");
+			expect(response.status).to.equal(400);
+		} finally {
+			config.setProp(ConfigKey.autotestSecret, secret);
+		}
+	});
+
 	it("Should respond to a valid backend detail request", async function () {
 		let response = null;
 		let body: ClassyConfigurationPayload;

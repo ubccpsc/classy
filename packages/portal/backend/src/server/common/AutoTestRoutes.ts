@@ -10,6 +10,7 @@ import { Factory } from "@backend/Factory";
 import IREST, { type ClassyRequest } from "@backend/server/IREST";
 import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
+import { Secrets } from "@common/Secrets";
 import { AutoTestResult } from "@common/types/AutoTestTypes";
 import { CommitTarget } from "@common/types/ContainerTypes";
 import {
@@ -78,8 +79,7 @@ export class AutoTestRoutes implements IREST {
 	 * @returns {Promise<void>} sends a 400 to stop the chain, or returns to continue
 	 */
 	public static async isAutoTest(req: ClassyRequest, res: FastifyReply): Promise<void> {
-		const providedSecret = req.headers.token;
-		if (Config.getInstance().getProp(ConfigKey.autotestSecret) !== providedSecret) {
+		if (Secrets.matches(req.headers.token, Config.getInstance().getProp(ConfigKey.autotestSecret)) === false) {
 			// NOTE: the provided value is deliberately not echoed back or logged; it is
 			// caller-supplied and reflecting it just puts noise (or someone else's token) in
 			// the logs and the response body.

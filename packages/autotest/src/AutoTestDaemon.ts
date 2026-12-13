@@ -5,6 +5,7 @@
 import AutoTestServer from "@autotest/server/AutoTestServer";
 import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
+import { Secrets } from "@common/Secrets";
 
 /**
  * Starts the server; does not listen to whether the start was successful.
@@ -12,6 +13,13 @@ import Log from "@common/Log";
 export class AutoTestDaemon {
 	public async initServer(): Promise<void> {
 		Log.info("AutoTestDaemon::initServer() - start");
+
+		// placeholder or guessable secrets (.env.sample's values, a short AUTOTEST_SECRET) are not run with
+		const problems = Secrets.configProblems();
+		if (problems.length > 0) {
+			Log.error("AutoTestDaemon::initServer() - refusing to start; fix these in .env: " + problems.join("; "));
+			return;
+		}
 
 		const portNum = Number(Config.getInstance().getProp(ConfigKey.autotestPort));
 

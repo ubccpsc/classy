@@ -5,7 +5,7 @@ import IREST, { type ClassyRequest } from "@backend/server/IREST";
 import { AuditLabel } from "@backend/Types";
 import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
-import * as crypto from "crypto";
+import { Secrets } from "@common/Secrets";
 import type { FastifyInstance, FastifyReply } from "fastify";
 
 /**
@@ -138,30 +138,13 @@ export class ExportRoutes implements IREST {
 				Log.warn("ExportRoutes::consumerFor(..) - ignoring API_TOKENS entry with an empty token for: " + name);
 				continue;
 			}
-			if (ExportRoutes.tokensMatch(provided, token) === true) {
+			if (Secrets.matches(provided, token) === true) {
 				// no early return: comparing against every entry keeps the work independent of
 				// which entry matched
 				matched = name;
 			}
 		}
 		return matched;
-	}
-
-	/**
-	 * Constant-time token comparison.
-	 *
-	 * timingSafeEqual throws on a length mismatch, which would leak the configured length, so the
-	 * lengths are checked first and a mismatch still walks the whole comparison.
-	 */
-	private static tokensMatch(provided: string, configured: string): boolean {
-		const a = Buffer.from(provided, "utf8");
-		const b = Buffer.from(configured, "utf8");
-		if (a.length !== b.length) {
-			// compare b against itself so the timing does not depend on the length difference
-			crypto.timingSafeEqual(b, b);
-			return false;
-		}
-		return crypto.timingSafeEqual(a, b);
 	}
 
 	/**

@@ -1,9 +1,9 @@
 import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
+import { Secrets } from "@common/Secrets";
 import { CommitTarget } from "@common/types/ContainerTypes";
 import Util from "@common/Util";
 import { WebhookSignature } from "@common/WebhookSignature";
-import * as crypto from "crypto";
 import Docker from "dockerode";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import * as fs from "fs";
@@ -205,17 +205,7 @@ export default class AutoTestRouteHandler {
 	 * the admin UI behind it) sees the same thing from all three image endpoints.
 	 */
 	public static async requireSecret(request: FastifyRequest, reply: FastifyReply): Promise<void> {
-		const expected = Config.getInstance().getProp(ConfigKey.autotestSecret);
-		const provided = request.headers.token;
-		// fail closed on an unset secret; compare hashes so the comparison is constant-time
-		// whatever the lengths are
-		const digest = (value: string) => crypto.createHash("sha256").update(value, "utf8").digest();
-		const matches =
-			typeof expected === "string" &&
-			expected.length > 0 &&
-			typeof provided === "string" &&
-			crypto.timingSafeEqual(digest(provided), digest(expected)) === true;
-		if (matches === false) {
+		if (Secrets.matches(request.headers.token, Config.getInstance().getProp(ConfigKey.autotestSecret)) === false) {
 			Log.warn("AutoTestRouteHandler::requireSecret(..) - refused; " + request.method + " " + request.url.split("?")[0]);
 			reply.code(403).send({ success: false, message: "Invalid request (secret mismatch)." });
 		}
