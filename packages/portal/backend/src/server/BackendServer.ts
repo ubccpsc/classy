@@ -131,8 +131,14 @@ export default class BackendServer {
 			// which Fastify has. The values below are what the frontend actually needs: it sends
 			// user/token/org on every call, and the OAuth flow needs credentials allowed. Preflights
 			// answer 204 to match the previous behaviour.
+			//
+			// Only the portal's own origin, which serves the frontend, may make credentialed requests and
+			// read the answers. Reflecting any origin let a page on another host do it with a staff
+			// member's cookie: a page on another ubc.ca host counts as the same site, so the browser
+			// attaches the portal's cookie to the requests that page makes here.
+			const portalOrigin = this.config.getProp(ConfigKey.publichostname);
 			await this.rest.register(fastifyCors, {
-				origin: true, // reflect the request origin, as the old handler did
+				origin: (origin, callback) => callback(null, origin === portalOrigin),
 				credentials: true,
 				methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
 				allowedHeaders: ["Accept", "Accept-Version", "Content-Type", "Api-Version", "user-agent", "user", "token", "org", "name"],

@@ -1914,9 +1914,9 @@ describe("Admin Routes", function () {
 		expect(ex).to.be.null;
 	});
 
-	// NOTE: admin routes accept credentials either as user/token headers or from a cookie -- the
-	// cookie path is what makes attachment links work in the browser. Its branches were unexecuted,
-	// and cookie parsing is exactly the sort of thing a REST-layer swap re-implements.
+	// NOTE: admin routes accept credentials either as user/token headers or, on GET requests, from a
+	// cookie -- the cookie path is what makes attachment links work in the browser. Its branches were
+	// unexecuted, and cookie parsing is exactly the sort of thing a REST-layer swap re-implements.
 
 	it("Should authenticate an admin from a token cookie.", async function () {
 		// the frontend stores "<token>__<user>"; Firefox dislikes multiple cookies, hence the join
@@ -1950,6 +1950,17 @@ describe("Admin Routes", function () {
 
 		expect(response.status).to.equal(401);
 		expect(body.failure).to.not.be.undefined;
+	});
+
+	it("Should not accept a token cookie on a request that can change something.", async function () {
+		// the cookie that authenticates the GET above: a page on another ubc.ca host can get a browser to
+		// send it with a form post, but cannot add the user/token headers
+		const response = await request(app)
+			.post("/portal/admin/course")
+			.set("Cookie", "token=" + userToken + "__" + userName)
+			.send({});
+
+		expect(response.status).to.equal(401);
 	});
 
 	it("Should delete a deliverable and attribute the audit record to the caller", async function () {

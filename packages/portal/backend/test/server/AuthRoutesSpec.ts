@@ -71,19 +71,32 @@ describe("Auth Routes", function () {
 	});
 
 	it("Should answer a CORS preflight with the headers the frontend needs.", async function () {
-		const response = await request(app)
-			.options("/portal/getCredentials")
-			.set({ origin: "https://localhost", "access-control-request-method": "GET" });
+		const origin = Config.getInstance().getProp(ConfigKey.publichostname);
+		const response = await request(app).options("/portal/getCredentials").set({ origin: origin, "access-control-request-method": "GET" });
 		Log.test("preflight -> " + response.status + "; headers: " + JSON.stringify(response.headers));
 
 		expect(response.status).to.equal(204);
 		expect(response.headers["access-control-allow-credentials"]).to.equal("true");
-		expect(response.headers["access-control-allow-origin"]).to.equal("https://localhost");
+		expect(response.headers["access-control-allow-origin"]).to.equal(origin);
 
 		// the frontend sends user/token headers on every call, so they must be allowed through
 		expect(response.headers["access-control-allow-headers"]).to.contain("user");
 		expect(response.headers["access-control-allow-headers"]).to.contain("token");
 		expect(response.headers["access-control-allow-methods"]).to.contain("GET");
+	});
+
+	it("Should not let a page on another origin make credentialed requests.", async function () {
+		// even another ubc.ca host: it counts as the same site, so the browser attaches the portal's cookie
+		// to the requests its pages make here
+		const origin = "https://elsewhere.ubc.ca";
+		const preflight = await request(app)
+			.options("/portal/admin/course")
+			.set({ origin: origin, "access-control-request-method": "POST", "access-control-request-headers": "user,token" });
+		const read = await request(app).get("/portal/config").set({ origin: origin });
+
+		for (const response of [preflight, read]) {
+			expect(response.headers["access-control-allow-origin"]).to.be.undefined;
+		}
 	});
 
 	it("Should be able to get some credentials for an admin.", async function () {
@@ -277,6 +290,16 @@ describe("Auth Routes", function () {
 			const auth = await dc.getAuth(TestHarness.USER1.id);
 			expect(auth, "an Auth record must be written").to.not.be.null;
 			expect(auth.token).to.equal(stub.accessToken);
+		});
+
+		it("Should set a session cookie that is sent over HTTPS only, and not with other sites' requests.", async function () {
+			stub.login = TestHarness.USER1.github;
+
+			const response = await request(app).get("/authCallback?code=someOAuthCode").set({ host: "localhost:3000" });
+
+			const cookie = String(response.headers["set-cookie"]);
+			expect(cookie).to.match(/;\s*Secure(;|$)/);
+			expect(cookie).to.match(/;\s*SameSite=Lax(;|$)/);
 		});
 
 		it("Should reset the person's kind on login.", async function () {

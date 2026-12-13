@@ -107,9 +107,15 @@ export class RouteUtil {
 			let user = req.headers.user;
 			let token = req.headers.token;
 
-			// fallback to getting token from cookies
-			// this is useful for providing links in for attachments, but also might become the default in the future
-			if ((typeof user === "undefined" || typeof token === "undefined") && typeof req.headers.cookie !== "undefined") {
+			// fallback to getting token from cookies, for links (run output, handback files, the stdio
+			// viewer), which cannot carry headers and are always GETs. Anything else must send the headers:
+			// a page on another origin can get a browser to send the cookie, but it cannot add headers
+			// without a CORS preflight, which only the portal's own origin passes (see BackendServer).
+			if (
+				(typeof user === "undefined" || typeof token === "undefined") &&
+				req.method === "GET" &&
+				typeof req.headers.cookie !== "undefined"
+			) {
 				// the following snippet is a tiny modification based on a snippet in App.validateCredentials()
 				// https://github.com/ubccpsc/classy/blob/bbe1d564f21d828101935892103b51453ed7863f/
 				// packages/portal/frontend/src/app/App.ts#L200

@@ -340,7 +340,10 @@ export class AuthRoutes implements IREST {
 
 			// this is tricky; need to redirect to the client with a cookie being set on the connection
 			// only header method that worked for me
-			const cookie = "token=" + token + "__" + person.id; // Firefox does not like multiple tokens (line above)
+			// Secure: never sent over plain HTTP. SameSite=Lax: not sent with requests that other sites' pages
+			// make, but still sent when someone follows a link here, e.g., from a GitHub comment to their run
+			// output (Strict would drop it then). Not HttpOnly: the frontend reads it (App.validateCredentials).
+			const cookie = "token=" + token + "__" + person.id + "; Secure; SameSite=Lax"; // Firefox does not like multiple tokens (line above)
 			Log.trace("AuthRoutes::performAuthCallback(..) - /authCallback - redirect homepage; cookie: " + cookie);
 			return {
 				cookie: cookie,
