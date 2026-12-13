@@ -424,6 +424,48 @@ describe("General Routes", function () {
 		expect(body, "directory listing body was empty").to.be.a("string").with.length.greaterThan(0);
 	});
 
+	it("Should list file names in a directory as text, not as markup.", async function () {
+		// student code names the files in its output, and a name must show as a name: neither one
+		// may become an element of the page or end the link's attribute
+		const names = ["<img src=x onerror=alert(1)>.txt", 'x" onmouseover="alert(1).txt'];
+		for (const name of names) {
+			fs.outputFileSync(STUDENTRESOURCEPATH + name, "x");
+		}
+		try {
+			const auth = await DatabaseController.getInstance().getAuth(TestHarness.USER1.id);
+			const response = await request(app).get("/portal/resource/TESTID/student/").set("user", auth.personId).set("token", auth.token);
+
+			expect(response.status).to.equal(200);
+			expect(response.text, "a file name became an element").to.not.contain("<img");
+			expect(response.text, "a file name closed the link's attribute").to.not.contain('" onmouseover="');
+			expect(response.text, "the names are still listed").to.contain("&lt;img src=x onerror=alert(1)&gt;.txt");
+			expect(response.text).to.contain("x&quot; onmouseover=&quot;alert(1).txt");
+		} finally {
+			for (const name of names) {
+				fs.removeSync(STUDENTRESOURCEPATH + name);
+			}
+		}
+	});
+
+	it("Should serve run output so that nothing in it can run as a page of the portal.", async function () {
+		// student code writes these files, and they are served from the portal's own origin with no
+		// content type, so a browser renders one that looks like HTML as a page
+		const file = STUDENTRESOURCEPATH + "looks-like-a-page.txt";
+		fs.outputFileSync(file, "<script>alert(1)</script>");
+		try {
+			const auth = await DatabaseController.getInstance().getAuth(TestHarness.USER1.id);
+			for (const url of ["/portal/resource/TESTID/student/looks-like-a-page.txt", "/portal/resource/TESTID/student/"]) {
+				const response = await request(app).get(url).set("user", auth.personId).set("token", auth.token);
+				const policy: string = response.headers["content-security-policy"] ?? "";
+				expect(response.status, url).to.equal(200);
+				expect(policy, url).to.match(/\bsandbox\b/);
+				expect(policy, url).to.not.contain("allow-scripts");
+			}
+		} finally {
+			fs.removeSync(file);
+		}
+	});
+
 	it("Admin should be able to get get an admin resource.", async function () {
 		const dc: DatabaseController = DatabaseController.getInstance();
 

@@ -187,8 +187,13 @@ export default class GeneralRoutes implements IREST {
 			.send(fs.createReadStream(file));
 	}
 
+	/** Text made safe to place in an HTML page, as element content or as a quoted attribute value. */
+	private static escapeHtml(text: string): string {
+		return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+	}
+
 	private static missingHandbackHtml(delivId: string, fileName: string): string {
-		const esc = (v: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+		const esc = GeneralRoutes.escapeHtml;
 		return (
 			'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>File not found</title>' +
 			"<style>body{font-family:sans-serif;max-width:40em;margin:3em auto;padding:0 1em;line-height:1.5}</style></head><body>" +
@@ -267,6 +272,10 @@ export default class GeneralRoutes implements IREST {
 				if ((await fs.realpath(filePath)) !== posix.resolve((await fs.realpath(runsDir)) + path)) {
 					throw new Error("the path goes through a link");
 				}
+				// The same files are served from the portal's own origin, so a browser must never run
+				// one as a page of the portal: without allow-scripts nothing in it can run, and keeping
+				// the origin lets an HTML report's own stylesheets and images still load.
+				res.header("Content-Security-Policy", "sandbox allow-same-origin");
 				if (fs.lstatSync(filePath).isDirectory()) {
 					Log.trace("GeneralRoutes::getResource(..) - File was actually a directory: " + filePath);
 					const html = GeneralRoutes.generateDirectoryHtml(filePath, path, req.url);
@@ -318,7 +327,7 @@ export default class GeneralRoutes implements IREST {
 	 * by hand: a fresh run on the latest commit, or a new commit on a branch from the old one.
 	 */
 	public static missingResourceHtml(path: string): string {
-		const shown = path.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+		const shown = GeneralRoutes.escapeHtml(path);
 		return (
 			'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Report not found</title>' +
 			"<style>body{font-family:sans-serif;max-width:40em;margin:3em auto;padding:0 1em;line-height:1.5}code{word-break:break-all}</style>" +
@@ -340,10 +349,13 @@ export default class GeneralRoutes implements IREST {
 
 	public static generateDirectoryHtml(absolutePath: string, relativePath: string, baseUrl: string): string {
 		const directoryAddress: string = Config.getInstance().getProp(ConfigKey.publichostname) + baseUrl.replace(/\/$/, "");
-		let body = `<html lang="en"><body><p><strong>${relativePath}</strong></p>`;
+		// NOTE: escaped: student code names the files in its output, and a name must show as a name,
+		// never become markup in this page (getResource also sandboxes the page, as a second layer)
+		const esc = GeneralRoutes.escapeHtml;
+		let body = `<html lang="en"><body><p><strong>${esc(relativePath)}</strong></p>`;
 		body += [".."]
 			.concat(fs.readdirSync(absolutePath))
-			.map((file) => `<p><a href="${directoryAddress}/${file}">${file}</a></p>`)
+			.map((file) => `<p><a href="${esc(directoryAddress + "/" + file)}">${esc(file)}</a></p>`)
 			.join("");
 		body += "</body></html>";
 		return body;
