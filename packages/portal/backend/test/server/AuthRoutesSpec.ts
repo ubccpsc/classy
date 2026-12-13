@@ -181,63 +181,22 @@ describe("Auth Routes", function () {
 		expect(body.success).to.not.be.undefined;
 	}).timeout(TestHarness.TIMEOUT);
 
-	/**
-	 * This one is a bit controversial:
-	 *
-	 * While this means students _could_ log each other out, it also means that we
-	 * do not get into states where people cannot log out on their own. Better safe
-	 * than sorry in this dimension.
-	 */
-	it("Should be able to logout even if token is bad.", async function () {
+	it("Should not log a user out without their token.", async function () {
 		const dc: DatabaseController = DatabaseController.getInstance();
-
-		// make sure there is a token to logout
 		await dc.writeAuth({ personId: TestHarness.USER1.id, token: "testtoken" });
 
-		const auth = await dc.getAuth(TestHarness.USER1.id);
-		expect(auth).to.not.be.null;
-
-		let response = null;
-		let body: AuthTransportPayload;
 		const url = "/portal/logout";
-		try {
-			Log.test("Making undefined token request");
-			// undefined token
-			response = await request(app).get(url).set("user", auth.personId);
-			Log.test("Response received");
-			body = response.body;
-		} catch (err) {
-			Log.test("ERROR: " + err);
+		const noToken = await request(app).get(url).set("user", TestHarness.USER1.id);
+		const wrongToken = await request(app).get(url).set("user", TestHarness.USER1.id).set("token", "nottesttoken");
+
+		for (const response of [noToken, wrongToken]) {
+			expect(response.status).to.equal(400);
+			expect(response.body.failure).to.not.be.undefined;
 		}
-		Log.test("checking assertions on: response");
-
-		Log.test(response.status + " -> " + JSON.stringify(body));
-		expect(response.status).to.equal(200);
-		expect(body.success).to.not.be.undefined;
-
-		try {
-			Log.test("Making null token request");
-			// null token
-			response = await request(app).get(url).set("user", auth.personId).set("token", null);
-			Log.test("Response received");
-			body = response.body;
-		} catch (err) {
-			Log.test("ERROR: " + err);
-		}
-		Log.test("checking assertions on: response");
-
-		Log.test(response.status + " -> " + JSON.stringify(body));
-		expect(response.status).to.equal(200);
-		expect(body.success).to.not.be.undefined;
+		const auth = await dc.getAuth(TestHarness.USER1.id);
+		expect(auth?.token, "the session should still be there").to.equal("testtoken");
 	}).timeout(TestHarness.TIMEOUT);
 
-	/**
-	 * This one is a bit controversial:
-	 *
-	 * While this means students _could_ log each other out, it also means that we
-	 * do not get into states where people cannot log out on their own. Better safe
-	 * than sorry in this dimension.
-	 */
 	it("Should fail to logout if user is bad.", async function () {
 		const dc: DatabaseController = DatabaseController.getInstance();
 
