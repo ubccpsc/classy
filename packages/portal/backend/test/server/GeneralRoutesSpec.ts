@@ -12,6 +12,7 @@ import Log from "@common/Log";
 import { TestHarness } from "@common/TestHarness";
 import { ConfigTransportPayload, Payload, TeamFormationTransport } from "@common/types/PortalTypes";
 import type * as http from "http";
+import { get as httpGet } from "http";
 import request from "supertest";
 
 describe("General Routes", function () {
@@ -19,9 +20,9 @@ describe("General Routes", function () {
 
 	let server: BackendServer = null;
 
-	let ADMINRESOURCEPATH = null;
-	let STAFFRESOURCEPATH = null;
-	let STUDENTRESOURCEPATH = null;
+	let ADMINRESOURCEPATH: string = null;
+	let STAFFRESOURCEPATH: string = null;
+	let STUDENTRESOURCEPATH: string = null;
 
 	before(async () => {
 		Log.test("GeneralRoutes::before - start");
@@ -446,6 +447,69 @@ describe("General Routes", function () {
 		expect(response.status).to.equal(200);
 		expect(body.for).to.not.be.undefined;
 		expect(body.for).to.equal("admin");
+	});
+
+	/**
+	 * Run directories are written by student code in the grading container, and the portal reads
+	 * them with its own permissions. A link planted there, or a `..` in the address, must not
+	 * reach anything but the file the path literally names.
+	 */
+	describe("resource paths", function () {
+		const SECRET = "not for students";
+		let secretFile: string;
+
+		before(function () {
+			// outside runs/, where the portal's .env, the database files and backups live
+			secretFile = Config.getInstance().getProp(ConfigKey.persistDir) + "/resourcePathsSpecSecret.txt";
+			fs.outputFileSync(secretFile, SECRET);
+			fs.ensureSymlinkSync(secretFile, STUDENTRESOURCEPATH + "outside.txt");
+			fs.ensureSymlinkSync(STAFFRESOURCEPATH + "file.json", STUDENTRESOURCEPATH + "staffcopy.json");
+		});
+
+		after(function () {
+			fs.removeSync(STUDENTRESOURCEPATH + "outside.txt");
+			fs.removeSync(STUDENTRESOURCEPATH + "staffcopy.json");
+			fs.removeSync(secretFile);
+		});
+
+		/**
+		 * GET a resource as a student, with the path sent exactly as written: supertest would tidy
+		 * '..' out of it first, and an attacker's client would not.
+		 */
+		async function studentGet(resource: string): Promise<{ status: number; text: string }> {
+			const auth = await DatabaseController.getInstance().getAuth(TestHarness.USER1.id);
+			const options = {
+				port: (app.address() as any).port,
+				path: "/portal/resource" + resource,
+				headers: { user: auth.personId, token: auth.token },
+			};
+			return new Promise((resolve, reject) => {
+				httpGet(options, (res) => {
+					let text = "";
+					res.on("data", (chunk) => (text += chunk));
+					res.on("end", () => resolve({ status: res.statusCode, text: text }));
+				}).on("error", reject);
+			});
+		}
+
+		it("Should not follow a link in student output to a file outside the runs directory.", async function () {
+			const response = await studentGet("/TESTID/student/outside.txt");
+			expect(response.text).to.not.contain(SECRET);
+			expect(response.status).to.equal(404);
+		});
+
+		it("Should not follow a link in student output to staff output.", async function () {
+			// a check that only kept reads inside runs/ would pass the test above, but not this one
+			const response = await studentGet("/TESTID/student/staffcopy.json");
+			expect(response.text).to.not.contain('"staff"');
+			expect(response.status).to.equal(404);
+		});
+
+		it("Should judge a path with '..' by where it leads, not by the folder it passes through.", async function () {
+			const response = await studentGet("/TESTID/student/../staff/file.json");
+			expect(response.text).to.not.contain('"staff"');
+			expect(response.status).to.equal(401);
+		});
 	});
 
 	// it.only("Staff should be able to get get a staff resource.", async function() {

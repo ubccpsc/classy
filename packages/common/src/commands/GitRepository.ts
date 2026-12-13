@@ -18,6 +18,12 @@ interface Repository {
 	clone(url: string, dir: string): Promise<CommandResult>;
 
 	/**
+	 * Wrapper for git remote set-url origin.
+	 * @param url The new address of the origin remote.
+	 */
+	setOriginUrl(url: string): Promise<CommandResult>;
+
+	/**
 	 * Wrapper for git rev-parse HEAD.
 	 * @returns the full SHA for the most recent commit.
 	 */
@@ -43,6 +49,11 @@ export class GitRepository extends Command implements Repository {
 	public async clone(url: string): Promise<CommandResult> {
 		const args: string[] = ["clone", url, this.path];
 		return await this.executeCommand(args, { env: { GIT_TERMINAL_PROMPT: "0" } });
+	}
+
+	public async setOriginUrl(url: string): Promise<CommandResult> {
+		const args: string[] = ["remote", "set-url", "origin", url];
+		return await this.executeCommand(args, { cwd: this.path });
 	}
 
 	public async getSha(): Promise<string> {

@@ -16,6 +16,7 @@ import {
 import Util from "@common/Util";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import * as fs from "fs-extra";
+import { posix } from "path";
 import { AuthController } from "../../controllers/AuthController";
 import { DatabaseController } from "../../controllers/DatabaseController";
 import { DeliverablesController } from "../../controllers/DeliverablesController";
@@ -229,7 +230,9 @@ export default class GeneralRoutes implements IREST {
 		// const user = req.headers.user;
 		// const token = req.headers.token;
 		// const params = req.params;
-		const path = req.url.substring(16); // this strips off the route prefix (i.e., /portal/resource)
+		// strip the route prefix (i.e., /portal/resource), then resolve any '..' before the path is
+		// authorized
+		const path = posix.normalize(req.url.substring(16));
 
 		const identity = await GeneralRoutes.identityFor(req, res);
 		if (identity === null) {
@@ -253,10 +256,17 @@ export default class GeneralRoutes implements IREST {
 			// authorization check, which throws when the user may not read this path.
 			await GeneralRoutes.performGetResource(identity, path);
 
-			const filePath = Config.getInstance().getProp(ConfigKey.persistDir) + "/runs" + path;
+			const runsDir = Config.getInstance().getProp(ConfigKey.persistDir) + "/runs";
+			const filePath = runsDir + path;
 			Log.trace("GeneralRoutes::getResource(..) - start; trying to read file: " + filePath);
 
 			try {
+				// Student code writes the run directories and the portal reads them with its own
+				// permissions, so serve only what the path literally names: a link anywhere along it
+				// (e.g., to the portal's .env, or from student/ into staff/) is treated as missing.
+				if ((await fs.realpath(filePath)) !== posix.resolve((await fs.realpath(runsDir)) + path)) {
+					throw new Error("the path goes through a link");
+				}
 				if (fs.lstatSync(filePath).isDirectory()) {
 					Log.trace("GeneralRoutes::getResource(..) - File was actually a directory: " + filePath);
 					const html = GeneralRoutes.generateDirectoryHtml(filePath, path, req.url);
@@ -269,7 +279,7 @@ export default class GeneralRoutes implements IREST {
 					// Fastify pipes it and responds chunked, so large AutoTest artifacts are
 					// still streamed rather than buffered (the spec asserts the chunked
 					// encoding). Stream errors after the headers are sent are Fastify's to
-					// handle; a missing file is caught by the lstatSync above.
+					// handle; a missing file is caught by the realpath above.
 					const rs = fs.createReadStream(filePath);
 					rs.on("end", () => {
 						Log.trace("GeneralRoutes::getResource(..) - done; finished reading file: " + filePath);

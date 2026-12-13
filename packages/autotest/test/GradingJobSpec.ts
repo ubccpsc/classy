@@ -2,8 +2,10 @@ import { GradingJob } from "@autotest/autotest/GradingJob";
 import Config, { ConfigKey } from "@common/Config";
 import { ContainerInput, ContainerState, GradeReport } from "@common/types/ContainerTypes";
 import { expect } from "chai";
+import { execFileSync } from "child_process";
 import * as Docker from "dockerode";
 import * as fs from "fs-extra";
+import * as http from "http";
 import { TestData } from "./TestData";
 
 class ContainerMock extends Docker.Container {
@@ -143,6 +145,93 @@ describe("GradingJob", function () {
 				expect(msg, cloneURL).to.match(/configured GitHub host/);
 			}
 		}).timeout(60000);
+	});
+
+	/**
+	 * prepare() clones with the bot token in the URL, and the clone is then mounted into the
+	 * grading container, where student code runs. Nothing it leaves there may contain the token.
+	 *
+	 * The real prepare() and real git: the configured GitHub host is pointed at a loopback server
+	 * publishing a local repository over git's plain ("dumb") HTTP protocol, which is static files.
+	 */
+	describe("#prepare", function () {
+		const config = Config.getInstance();
+		const root = config.getProp(ConfigKey.persistDir) + "/prepareSpecHost";
+		const realHost = config.getProp(ConfigKey.githubHost);
+		const realUid = config.getProp(ConfigKey.dockerUid);
+		let server: http.Server;
+		let sha: string;
+		let jobPath: string = null;
+
+		const git = (...args: string[]): string => execFileSync("git", args, { encoding: "utf8" }).trim();
+
+		before(async function () {
+			// a repository with one commit, published as <host>/classytest/prepareSpec.git
+			const work = root + "/work";
+			const published = root + "/classytest/prepareSpec.git";
+			await fs.emptyDir(root);
+			git("init", "-q", work);
+			git("-C", work, "-c", "user.name=test", "-c", "user.email=test@example.test", "commit", "-q", "--allow-empty", "-m", "first");
+			sha = git("-C", work, "rev-parse", "HEAD");
+			git("clone", "-q", "--bare", work, published);
+			git("-C", published, "update-server-info");
+
+			server = http.createServer((req, res) => {
+				fs.createReadStream(root + req.url.split("?")[0])
+					.on("error", () => res.writeHead(404).end())
+					.pipe(res);
+			});
+			await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+			config.setProp(ConfigKey.githubHost, "http://127.0.0.1:" + (server.address() as any).port);
+			// prepare() hands the run directory to this uid; the current user is the one that can
+			config.setProp(ConfigKey.dockerUid, String(process.getuid()));
+		});
+
+		after(async function () {
+			config.setProp(ConfigKey.githubHost, realHost);
+			config.setProp(ConfigKey.dockerUid, realUid);
+			await new Promise((resolve) => server.close(resolve));
+			await fs.remove(root);
+			if (jobPath !== null) {
+				await fs.remove(jobPath);
+			}
+		});
+
+		/** Every file under dir, recursively. */
+		async function filesUnder(dir: string): Promise<string[]> {
+			const out: string[] = [];
+			for (const name of await fs.readdir(dir)) {
+				const full = dir + "/" + name;
+				if ((await fs.lstat(full)).isDirectory()) {
+					out.push(...(await filesUnder(full)));
+				} else {
+					out.push(full);
+				}
+			}
+			return out;
+		}
+
+		it("Should leave no copy of the bot token in the clone it hands to the container.", async function () {
+			const input = JSON.parse(JSON.stringify(TestData.inputRecordA)) as ContainerInput;
+			input.target.commitSHA = sha;
+			input.target.cloneURL = config.getProp(ConfigKey.githubHost) + "/classytest/prepareSpec.git";
+			const job = new GradingJob(input);
+			jobPath = job.path;
+
+			await job.prepare();
+
+			const token: string = config.getProp(ConfigKey.githubBotToken).replace("token ", "");
+			expect(token.length, "setup: a bot token is configured").to.be.greaterThan(0);
+			const files = await filesUnder(job.path + "/assn");
+			expect(files, "setup: the clone has a .git/config").to.include(job.path + "/assn/.git/config");
+			for (const file of files) {
+				// NOTE: never print the contents; on CI they would hold the real token
+				const holdsToken = (await fs.readFile(file, "utf8")).includes(token);
+				expect(holdsToken, "the bot token is in " + file.substring(job.path.length)).to.be.false;
+			}
+			// graders that look at the remote still see where the code came from
+			expect(git("-C", job.path + "/assn", "remote", "get-url", "origin")).to.equal(input.target.cloneURL);
+		});
 	});
 
 	describe("#runDirectory", function () {

@@ -118,6 +118,9 @@ export class GradingJob {
 			const token = Config.getInstance().getProp(ConfigKey.githubBotToken).replace("token ", "");
 			const url = this.input.target.cloneURL.replace("://", `://${token}@`);
 			await repo.clone(url);
+			// git saves the clone URL, token included, in .git/config, and this directory is mounted
+			// into the grading container where student code runs; the token was only for the clone
+			await repo.setOriginUrl(this.input.target.cloneURL);
 			await repo.checkout(this.input.target.commitSHA);
 
 			// Change the permissions so that the grading container can read the files.
