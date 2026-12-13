@@ -2,7 +2,7 @@
 import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
 import Util from "@common/Util";
-import * as crypto from "crypto";
+import { WebhookSignature } from "@common/WebhookSignature";
 import fetch, { RequestInit, Response } from "node-fetch";
 import parseLinkHeader from "parse-link-header";
 import { Factory } from "../Factory";
@@ -1228,8 +1228,7 @@ export class GitHubActions implements IGitHubActions {
 	public async addWebhook(repoName: string, webhookEndpoint: string): Promise<boolean> {
 		Log.info("GitHubAction::addWebhook( " + repoName + ", " + webhookEndpoint + " ) - start");
 
-		let secret = Config.getInstance().getProp(ConfigKey.autotestSecret);
-		secret = crypto.createHash("sha256").update(secret, "utf8").digest("hex"); // webhook w/ sha256
+		const secret = WebhookSignature.keyFor(Config.getInstance().getProp(ConfigKey.autotestSecret));
 		// NOTE: do not log the secret; the hash is not a redaction, it is the value sent to
 		// GitHub and used to sign webhook payloads. Uncomment only for local debugging.
 		// Log.info("GitHubAction::addWebhook( .. ) - secret: " + secret);
@@ -1277,8 +1276,7 @@ export class GitHubActions implements IGitHubActions {
 		if (existingWebhooks.length === 1) {
 			const hookId = (existingWebhooks[0] as any).id;
 
-			let secret = Config.getInstance().getProp(ConfigKey.autotestSecret);
-			secret = crypto.createHash("sha256").update(secret, "utf8").digest("hex"); // webhook w/ sha256
+			const secret = WebhookSignature.keyFor(Config.getInstance().getProp(ConfigKey.autotestSecret));
 			// NOTE: do not log the secret; the hash is not a redaction, it is the value sent to
 			// GitHub and used to sign webhook payloads. Uncomment only for local debugging.
 			// Log.info("GitHubAction::updateWebhook( .. ) - secret: " + secret);

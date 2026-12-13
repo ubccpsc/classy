@@ -6,8 +6,7 @@ import Config, { ConfigKey } from "@common/Config";
  * AutoTest uses bot tokens to clone the repository being graded, and for posting
  * comments back. A webhook payload carries ready-made URLs for both
  * (repository.clone_url, repository.commits_url, issue.comments_url). Instead of
- * using these URL,s AutoTest generates the correct URLs from  GH_HOST and GH_API.
- *
+ * using these URLs, AutoTest generates the correct URLs from GH_HOST and GH_API.
  */
 export class GitHubUrls {
 	/**

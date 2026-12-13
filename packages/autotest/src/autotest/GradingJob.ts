@@ -47,7 +47,11 @@ export class GradingJob {
 			GradingJob.requireSafeSegment(this.input.target.delivId, "deliverable id");
 		}
 		this.id = this.input.target.commitSHA + "-" + this.input.target.delivId;
-
+		// NOTE: the run directory is keyed on the ref as well as the id, but the id is NOT.
+		// The queue admits one job per (commit, deliv, ref), so the same SHA pushed to two refs
+		// yields two concurrent jobs, which must not share a directory (each would delete the
+		// other's report). The id is left alone deliberately: it is the container's EXEC_ID and
+		// the record's graderTaskId, and graders may parse it.
 		this.dirName = this.id + GradingJob.refSuffix(this.input.target.ref);
 		this.path = Config.getInstance().getProp(ConfigKey.persistDir) + "/runs/" + this.dirName;
 

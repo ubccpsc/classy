@@ -29,8 +29,7 @@ export class WebhookSignature {
 	}
 
 	/**
-	 * The signature header GitHub would send for this body. This is for testing and tools,
-	 * verification does not use it.
+	 * The signature header GitHub would send for this body.
 	 */
 	public static sign(rawBody: string, autotestSecret: string, algorithm: "sha256" | "sha1" = "sha256"): string {
 		const key = WebhookSignature.keyFor(autotestSecret);
