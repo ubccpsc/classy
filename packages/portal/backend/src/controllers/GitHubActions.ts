@@ -3,8 +3,12 @@ import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
 import Util from "@common/Util";
 import { WebhookSignature } from "@common/WebhookSignature";
+import { execFile } from "child_process";
+import * as fs from "fs-extra";
 import fetch, { RequestInit, Response } from "node-fetch";
 import parseLinkHeader from "parse-link-header";
+import * as path from "path";
+import { promisify } from "util";
 import { Factory } from "../Factory";
 import { DatabaseController } from "./DatabaseController";
 import { BranchRule, GitIssueTuple, GitPersonTuple, GitRepoTuple, GitTeamTuple, Issue } from "./GitHubController";
@@ -12,6 +16,7 @@ import { addAuthTokenToUrl, RepoImporter } from "./RepoImporter";
 import { TeamController } from "./TeamController";
 
 const tmp = require("tmp-promise");
+const execFileAsync = promisify(execFile);
 tmp.setGracefulCleanup(); // cleanup files when done
 
 /**
@@ -2140,83 +2145,44 @@ export class GitHubActions implements IGitHubActions {
 		if (typeof force === "undefined") {
 			force = false;
 		}
-		// TAKEN FROM importFS
-
-		// generate temp path
-		const exec = require("child-process-promise").exec;
-		const tempDir = await tmp.dir({ dir: "/tmp", unsafeCleanup: true });
+		const tempDir = await tmp.dir({ tmpdir: "/tmp", unsafeCleanup: true });
 		const tempPath = tempDir.path;
-		const authedRepo = this.addGithubAuthToken(repoURL);
+		const target = path.resolve(tempPath, fileName);
 
-		// clone repository
-		// NOTE: these were function declarations placed after the try block, relying on hoisting,
-		// with a `const that = this` because both the declaration and its .then() callback rebind
-		// `this`. As arrow functions they close over `this` directly, but they are no longer
-		// hoisted, so they have to be defined before the calls below.
-		const run = async (command: string, label: string): Promise<void> => {
-			const result = await exec(command);
+		// Each step starts git directly with its arguments as they are. There is no shell, so
+		// nothing in the file name or the URL can run as a command of its own.
+		const run = async (label: string, args: string[], cwd?: string): Promise<void> => {
+			const result = await execFileAsync("git", args, { cwd: cwd });
 			Log.info("GitHubActions::writeFileToRepo(..)::" + label + "() - done");
 			this.reportStdOut(result.stdout, "GitHubActions::writeFileToRepo(..)::" + label + "()");
 			this.reportStdErr(result.stderr, "writeFileToRepo(..)::" + label + "()");
 		};
 
-		const cloneRepo = async (repoPath: string): Promise<void> => {
+		try {
+			if (target.startsWith(tempPath + path.sep) === false) {
+				throw new Error("the file must be inside the repository: " + fileName);
+			}
+
 			const cloneStart = Date.now();
 			Log.info("GitHubActions::writeFileToRepo(..)::cloneRepo() - cloning: " + repoURL);
-			await run(`git clone -q ${authedRepo} ${repoPath}`, "cloneRepo");
+			await run("cloneRepo", ["clone", "-q", this.addGithubAuthToken(repoURL), tempPath]);
 			Log.info("GitHubActions::writeFileToRepo(..)::cloneRepo() - took: " + Util.took(cloneStart));
-		};
 
-		const enterRepoPath = async (): Promise<void> => {
-			Log.info("GitHubActions::writeFileToRepo(..)::enterRepoPath() - entering: " + tempPath);
-			await run(`cd ${tempPath}`, "enterRepoPath");
-		};
-
-		const createNewFileForce = async (): Promise<void> => {
-			Log.info("GitHubActions::writeFileToRepo(..)::createNewFileForce() - writing: " + fileName);
-			await run(
-				`cd ${tempPath} && if [ -f ${fileName} ]; then rm ${fileName};  fi; echo "${fileContent}" >> ${fileName};`,
-				"createNewFileForce"
-			);
-		};
-
-		const createNewFile = async (): Promise<void> => {
-			Log.info("GitHubActions::writeFileToRepo(..)::createNewFile() - writing: " + fileName);
-			await run(`cd ${tempPath} && if [ ! -f ${fileName} ]; then echo \"${fileContent}\" >> ${fileName};fi`, "createNewFile");
-		};
-
-		const addFilesToRepo = async (): Promise<void> => {
-			Log.info("GitHubActions::writeFileToRepo(..)::addFilesToRepo() - start");
-			await run(`cd ${tempPath} && git add ${fileName}`, "addFilesToRepo");
-		};
-
-		const commitFilesToRepo = async (): Promise<void> => {
-			Log.info("GitHubActions::writeFileToRepo(..)::commitFilesToRepo() - start");
-			await run(`cd ${tempPath} && git commit -q -m "Update ${fileName}"`, "commitFilesToRepo");
-		};
-
-		const pushToRepo = async (): Promise<void> => {
-			Log.info("GitHubActions::writeFileToRepo(..)::pushToRepo() - start");
-			await run(`cd ${tempPath} && git push -q`, "pushToNewRepo");
-		};
-
-		try {
-			await cloneRepo(tempPath);
-			await enterRepoPath();
-			if (force) {
-				await createNewFileForce();
-			} else {
-				await createNewFile();
+			// an existing file is only replaced when forced
+			if (force === true || (await fs.pathExists(target)) === false) {
+				Log.info("GitHubActions::writeFileToRepo(..) - writing: " + fileName);
+				await fs.outputFile(target, fileContent + "\n");
 			}
-			await addFilesToRepo();
+
+			await run("addFilesToRepo", ["add", "--", fileName], tempPath);
 			try {
-				await commitFilesToRepo();
+				await run("commitFilesToRepo", ["commit", "-q", "-m", "Update " + fileName], tempPath);
 			} catch (_err) {
 				Log.warn("GithubActions::writeFileToRepo(..) - No file differences; " + "Did not write file to repo");
 				// this only fails when the files have not changed,
 				return true; // we technically "wrote" the file still
 			}
-			await pushToRepo();
+			await run("pushToNewRepo", ["push", "-q"], tempPath);
 		} catch (err) {
 			// NOTE: redact; the failed git command carries the bot token in its remote URL
 			Log.error("GithubActions::writeFileToRepo(..) - Error: " + this.redact(String(err)));

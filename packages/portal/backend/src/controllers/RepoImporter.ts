@@ -84,12 +84,12 @@ export class RepoImporter {
 		const usesSeedPath = typeof importPath === "string" && importPath !== "";
 		const label = usesSeedPath ? "GitHubAction::cloneRepo() seedPath" : "GitHubAction::cloneRepo()";
 
-		const cloneTempDir = await tmp.dir({ dir: "/tmp", unsafeCleanup: true });
+		const cloneTempDir = await tmp.dir({ tmpdir: "/tmp", unsafeCleanup: true });
 		let seedTempDir = null;
 
 		try {
 			if (usesSeedPath) {
-				seedTempDir = await tmp.dir({ dir: "/tmp", unsafeCleanup: true });
+				seedTempDir = await tmp.dir({ tmpdir: "/tmp", unsafeCleanup: true });
 				await this.cloneRepo(authedImportRepo, seedTempDir.path);
 				await this.checkout(seedTempDir.path, importBranch);
 				await this.moveFiles(seedTempDir.path, importPath, cloneTempDir.path);
