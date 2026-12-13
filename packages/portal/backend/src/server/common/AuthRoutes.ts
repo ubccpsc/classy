@@ -83,12 +83,11 @@ export class AuthRoutes implements IREST {
 	}
 
 	/**
-	 * Validates the credentials and then removes the authentication either way.
+	 * Removes the authentication, but only for the holder of the token (you can only log yourself out)
 	 *
 	 * NOTE: extracted from getLogout so the handler has a single, statically-known return type;
 	 * the previous inline chain returned a boolean from one .then() and a reply from the next,
-	 * which infers as Promise<unknown>. Behaviour is unchanged: the logout happens regardless of
-	 * whether the credentials were valid.
+	 * which infers as Promise<unknown>.
 	 *
 	 * @param user
 	 * @param token
@@ -97,8 +96,12 @@ export class AuthRoutes implements IREST {
 	private static async performLogout(user: string, token: string): Promise<boolean> {
 		const isValid = await AuthRoutes.ac.isValid(user, token);
 		Log.trace("AuthRoutes::performLogout( " + user + " ) - isValid: " + isValid);
+		if (isValid !== true) {
+			// refusing cannot leave anyone stuck logged in: the frontend clears its own copy of the
+			// credentials
+			return false;
+		}
 
-		// logout either way
 		const ac = new AuthController();
 		return ac.removeAuthentication(user);
 	}
