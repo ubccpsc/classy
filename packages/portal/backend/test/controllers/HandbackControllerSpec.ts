@@ -52,6 +52,35 @@ describe("HandbackController", function () {
 		return file;
 	}
 
+	/**
+	 * In a deployment the handback folder is a mount of a folder on the host. If nobody created
+	 * that folder, Docker does, owned by root, and the portal cannot write to it.
+	 */
+	describe("#storageProblem", function () {
+		it("Should find no problem with a folder it can write to, creating it if needed.", function () {
+			fs.removeSync(HandbackController.rootDir());
+
+			expect(HandbackController.storageProblem()).to.be.null;
+			expect(fs.statSync(HandbackController.rootDir()).isDirectory()).to.be.true;
+		});
+
+		it("Should say what is wrong, and how to fix it, when the folder cannot be used.", function () {
+			// a file where the folder should be: unusable whoever the tests run as
+			fs.removeSync(HandbackController.rootDir());
+			fs.writeFileSync(HandbackController.rootDir(), "");
+			try {
+				const problem = HandbackController.storageProblem();
+
+				expect(problem).to.contain("cannot be stored");
+				// the folder as the host names it, which is where it has to be fixed
+				expect(problem).to.contain(Config.getInstance().getProp(ConfigKey.hostDir) + "/handbacks");
+			} finally {
+				fs.removeSync(HandbackController.rootDir());
+				fs.ensureDirSync(HandbackController.rootDir());
+			}
+		});
+	});
+
 	it("Should reduce uploaded names to safe base names.", function () {
 		expect(HandbackController.safeFileName("a1b2c.pdf")).to.equal("a1b2c.pdf");
 		expect(HandbackController.safeFileName("marked/a1b2c.pdf"), "folder dropped").to.equal("a1b2c.pdf");

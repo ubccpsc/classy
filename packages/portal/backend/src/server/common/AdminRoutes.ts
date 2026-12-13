@@ -700,6 +700,11 @@ export default class AdminRoutes implements IREST {
 			if (deliv === null) {
 				return AdminRoutes.handleError(400, "Unknown deliverable: " + delivId, res);
 			}
+			const problem = HandbackController.storageProblem();
+			if (problem !== null) {
+				// the server's fault, not the upload's; say so in words an admin can pass on
+				return AdminRoutes.handleError(500, problem, res);
+			}
 			const saved = await RouteUtil.saveUploads(req);
 			const upload = saved.files.find((file: any) => file.fieldname === "handback");
 			if (typeof upload === "undefined") {

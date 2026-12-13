@@ -69,6 +69,28 @@ describe("Deployment configuration", function () {
 	});
 
 	/**
+	 * The data folder also holds the database's files and its backups. The portal is the service
+	 * the internet reaches and it serves files from disk, so it is given only the two folders it
+	 * uses: run output, which it only reads, and handbacks, which it also writes.
+	 */
+	it("Should mount only run output (read-only) and handbacks into the portal, not the whole data folder.", function () {
+		for (const file of composeFiles()) {
+			// the portal's service block: from its container_name to the next service
+			const portal = fs
+				.readFileSync(root + "/" + file, "utf8")
+				.split(/^ {4}(?=\w+:\s*$)/m)
+				.find((block) => /container_name: portal\b/.test(block));
+			expect(portal, file + ": has a portal service").to.be.a("string");
+			// every mount of the data folder or something in it, such as `- "${HOST_DIR}/runs:..."`, quoted or not
+			const mounts = (portal.match(/^\s*-\s*["']?\$\{?HOST_DIR\b.*$/gm) ?? []).map((line) => line.replace(/^\s*-\s*|["'\s]/g, ""));
+			expect(mounts.sort(), file).to.deep.equal([
+				"${HOST_DIR}/handbacks:${PERSIST_DIR}/handbacks",
+				"${HOST_DIR}/runs:${PERSIST_DIR}/runs:ro",
+			]);
+		}
+	});
+
+	/**
 	 * The pages load some scripts and stylesheets from public CDNs. Each must name an exact version
 	 * and carry an integrity hash, so that what a browser runs is the file that was reviewed: without
 	 * them the CDN, or a new release of the package, decides what runs in an admin's session.

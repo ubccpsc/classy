@@ -107,6 +107,28 @@ describe("Handback Routes", function () {
 		expect(response.body.success.unmatched).to.deep.equal(["stranger.pdf"]);
 	});
 
+	it("Should tell an admin that the server cannot store handbacks, not show a file system error.", async function () {
+		// a file where the handback folder should be, as unusable as a folder the portal may not write to
+		const zipPath = zipOf({ [USER1_FILE]: "user1 midterm" });
+		const root = HandbackController.rootDir();
+		fs.moveSync(root, root + ".aside");
+		fs.writeFileSync(root, "");
+		try {
+			const response = await request(app)
+				.post("/portal/admin/handback/" + DELIV)
+				.attach("handback", zipPath)
+				.set(admin);
+
+			expect(response.status).to.equal(500);
+			expect(response.body.failure.message).to.contain("cannot be stored");
+			// not the raw error, which names a path inside the container that means nothing to an admin
+			expect(response.body.failure.message).to.not.contain(root);
+		} finally {
+			fs.removeSync(root);
+			fs.moveSync(root + ".aside", root);
+		}
+	});
+
 	it("Should refuse an upload for an unknown deliverable, a non-zip without a CSID, and a non-admin.", async function () {
 		const zipPath = zipOf({ [USER1_FILE]: "x" });
 		const unknownDeliv = await request(app).post("/portal/admin/handback/noSuchDeliv").attach("handback", zipPath).set(admin);

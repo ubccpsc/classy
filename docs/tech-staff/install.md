@@ -59,6 +59,7 @@ NOTE: These instructions will work for a Linux operating system. OS/X requires t
     mkdir /var/opt/classy/backups  # for database backups
     mkdir /var/opt/classy/db       # for database storage
     mkdir /var/opt/classy/runs     # for grading container output
+    mkdir /var/opt/classy/handbacks  # for files handed back to students
     chown -Rh classy:classy /var/opt/classy
     find /var/opt/classy -type d -exec chmod 770 {} \;
     find /var/opt/classy -type f -exec chmod 660 {} \;

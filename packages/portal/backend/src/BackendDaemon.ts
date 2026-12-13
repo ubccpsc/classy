@@ -6,6 +6,7 @@ import Config from "@common/Config";
 import Log from "@common/Log";
 import { Secrets } from "@common/Secrets";
 
+import { HandbackController } from "./controllers/HandbackController";
 import BackendServer from "./server/BackendServer";
 
 export class BackendDaemon {
@@ -24,6 +25,13 @@ export class BackendDaemon {
 		if (problems.length > 0) {
 			Log.error("BackendDaemon::start() - refusing to start; fix these in .env: " + problems.join("; "));
 			return false;
+		}
+
+		// worth knowing at deploy time, not when someone first hands back a midterm; only a warning,
+		// since a course that hands nothing back is not affected
+		const handbackProblem = HandbackController.storageProblem();
+		if (handbackProblem !== null) {
+			Log.warn("BackendDaemon::start() - " + handbackProblem);
 		}
 
 		// handle any config changes (specifically dev vs prod)

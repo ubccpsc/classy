@@ -72,7 +72,11 @@ services:
         volumes:
             - "${HOST_SSL_CERT_PATH}:${SSL_CERT_PATH}"
             - "${HOST_SSL_KEY_PATH}:${SSL_KEY_PATH}"
-            - "${HOST_DIR}:${PERSIST_DIR}:ro"
+            # only the two folders the portal uses, not the whole data folder (which also holds the
+            # database and its backups). Both must exist on the host, owned by the service user,
+            # before the stack starts: Docker creates a missing one as root, and writes to it fail.
+            - "${HOST_DIR}/runs:${PERSIST_DIR}/runs:ro"
+            - "${HOST_DIR}/handbacks:${PERSIST_DIR}/handbacks"
     proxy:
         build:
             args:

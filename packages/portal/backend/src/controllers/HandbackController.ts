@@ -38,6 +38,32 @@ export class HandbackController {
 	}
 
 	/**
+	 * Why handbacks cannot be stored, in words for whoever runs the server; null when they can.
+	 * Creates the folder if it is missing and can be created.
+	 *
+	 * In a deployment the folder is a mount of <hostDir>/handbacks. If that does not exist when the
+	 * stack starts, Docker creates it owned by root, and the portal, which does not run as root,
+	 * cannot write to it.
+	 */
+	public static storageProblem(): string | null {
+		const dir = HandbackController.rootDir();
+		try {
+			fs.ensureDirSync(dir);
+			fs.accessSync(dir, fs.constants.W_OK | fs.constants.X_OK);
+			return null;
+		} catch (err) {
+			const hostDir = Config.getInstance().getProp(ConfigKey.hostDir) + "/handbacks";
+			return (
+				"Handbacks cannot be stored: the server's handback folder is not writable (" +
+				err.code +
+				"). Technical staff: on the host, make sure " +
+				hostDir +
+				" exists and is owned by the user the portal runs as, then restart the portal."
+			);
+		}
+	}
+
+	/**
 	 * Where a handback is on disk. Every component has been sanitised before it gets here: the
 	 * deliverable and person are looked up, and the file name came through safeFileName.
 	 */
