@@ -41,6 +41,26 @@ describe("Deployment configuration", function () {
 	});
 
 	/**
+	 * A plugin's override replaces the base file's database image, so one left behind on an older
+	 * version would start that version on the newer one's data folder, which MongoDB refuses to do.
+	 * CI is included so the tests run against the version a deployment runs.
+	 */
+	it("Should run the same MongoDB version in every compose file and on CI.", function () {
+		const images: { [file: string]: string[] } = {};
+		for (const file of [...composeFiles(), ".circleci/config.yml"]) {
+			// e.g. `image: mongo:8.0.40`, or `- image: mongo:8.0.40` on CI
+			images[file] = fs.readFileSync(root + "/" + file, "utf8").match(/\bimage:\s*\S*mongo\S*/g) ?? [];
+			images[file] = images[file].map((line) => line.replace(/^image:\s*/, ""));
+		}
+		const expected = images["docker-compose.yml"];
+		expect(expected, "setup: the base file names one database image").to.have.length(1);
+		expect(expected[0]).to.match(/^mongo:\d+\.\d+\.\d+$/, "an exact version, not a moving tag");
+		for (const file of Object.keys(images)) {
+			expect(images[file], file).to.deep.equal(expected);
+		}
+	});
+
+	/**
 	 * AutoTest calls the portal's /portal/at routes on the internal network (BACKEND_URL), and they
 	 * accept the shared AutoTest secret, which can record grades. Nothing outside needs them except
 	 * the grading image routes the admin pages use, so the proxy answers the rest itself.
