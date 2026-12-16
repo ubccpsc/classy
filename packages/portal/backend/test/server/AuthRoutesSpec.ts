@@ -59,6 +59,24 @@ describe("Auth Routes", function () {
 		expect(response.headers.location).to.contain(Config.getInstance().getProp(ConfigKey.githubClientId));
 	});
 
+	it("Should send a fresh, unguessable state with the login redirect, and keep it in a cookie.", async function () {
+		// GitHub hands the state back on the callback. Without one, anyone could send a browser to the
+		// callback with their own code and leave its owner logged in as them.
+		const first = await request(app).get("/portal/auth");
+		const second = await request(app).get("/portal/auth");
+
+		const state = new URL(first.headers.location).searchParams.get("state");
+		expect(state).to.match(/^[0-9a-f]{64}$/);
+		expect(new URL(second.headers.location).searchParams.get("state")).to.not.equal(state);
+
+		const cookie = String(first.headers["set-cookie"]);
+		expect(cookie).to.contain("oauthState=" + state);
+		// not readable by scripts, HTTPS only, and still sent when GitHub redirects the browser back
+		expect(cookie).to.match(/;\s*HttpOnly(;|$)/);
+		expect(cookie).to.match(/;\s*Secure(;|$)/);
+		expect(cookie).to.match(/;\s*SameSite=Lax(;|$)/);
+	});
+
 	it("Should not authenticate a callback that has no OAuth code.", async function () {
 		const response = await request(app).get("/authCallback");
 		Log.test("/authCallback (no code) -> " + response.status + "; location: " + response.headers.location);
@@ -303,16 +321,36 @@ describe("Auth Routes", function () {
 			stub.reset();
 		});
 
+		/**
+		 * The callback can set two cookies: the session, and the state being forgotten.
+		 */
+		function cookieNamed(name: string, response: request.Response): string | undefined {
+			const cookies: string[] = [].concat(response.headers["set-cookie"] ?? []);
+			return cookies.find((cookie) => cookie.indexOf(name + "=") === 0);
+		}
+
+		/**
+		 * What GitHub does with a login this browser started: comes back with a code, and with the
+		 * state it was sent, while the browser still holds the cookie that state was kept in.
+		 */
+		async function callback(code: string): Promise<request.Response> {
+			const started = await request(app).get("/portal/auth");
+			const state = new URL(started.headers.location).searchParams.get("state");
+			return request(app)
+				.get("/authCallback?code=" + code + "&state=" + state)
+				.set({ host: "localhost:3000", cookie: "oauthState=" + state });
+		}
+
 		it("Should exchange the code and set a session cookie for a registered user.", async function () {
 			stub.login = TestHarness.USER1.github;
 
-			const response = await request(app).get("/authCallback?code=someOAuthCode").set({ host: "localhost:3000" });
+			const response = await callback("someOAuthCode");
 			Log.test("callback -> " + response.status + "; cookie: " + response.headers["set-cookie"]);
 
 			expect(response.status, "a successful login redirects").to.equal(302);
 
 			// the frontend reads "<token>__<user>" back out of this cookie
-			const cookie = String(response.headers["set-cookie"]);
+			const cookie = cookieNamed("token", response);
 			expect(cookie).to.contain(stub.accessToken);
 			expect(cookie).to.contain("__" + TestHarness.USER1.id);
 
@@ -325,7 +363,7 @@ describe("Auth Routes", function () {
 		it("Should not write the new session's token, or the OAuth client secret, to the log.", async function () {
 			stub.login = TestHarness.USER1.github;
 
-			const output = await logged(() => request(app).get("/authCallback?code=someOAuthCode").set({ host: "localhost:3000" }));
+			const output = await logged(() => callback("someOAuthCode"));
 
 			expect(output, "setup: the login was logged").to.contain("AuthRoutes::performAuthCallback");
 			expect(output).to.not.contain(stub.accessToken);
@@ -335,11 +373,23 @@ describe("Auth Routes", function () {
 		it("Should set a session cookie that is sent over HTTPS only, and not with other sites' requests.", async function () {
 			stub.login = TestHarness.USER1.github;
 
-			const response = await request(app).get("/authCallback?code=someOAuthCode").set({ host: "localhost:3000" });
+			const response = await callback("someOAuthCode");
 
-			const cookie = String(response.headers["set-cookie"]);
+			const cookie = cookieNamed("token", response);
 			expect(cookie).to.match(/;\s*Secure(;|$)/);
 			expect(cookie).to.match(/;\s*SameSite=Lax(;|$)/);
+		});
+
+		it("Should forget the state once it has been used, whether or not the login then succeeds.", async function () {
+			stub.login = TestHarness.USER1.github;
+			const succeeded = await callback("someOAuthCode");
+			stub.tokenExchangeSucceeds = false;
+			const failed = await callback("expiredCode");
+
+			for (const response of [succeeded, failed]) {
+				// an empty value that has already expired, for the path the cookie was set on
+				expect(cookieNamed("oauthState", response)).to.match(/^oauthState=;.*Max-Age=0;.*Path=\/authCallback(;|$)/);
+			}
 		});
 
 		it("Should reset the person's kind on login.", async function () {
@@ -352,7 +402,7 @@ describe("Auth Routes", function () {
 			await dc.writePerson(before);
 
 			stub.login = TestHarness.USER1.github;
-			await request(app).get("/authCallback?code=someOAuthCode").set({ host: "localhost:3000" });
+			await callback("someOAuthCode");
 
 			const after = await dc.getPerson(TestHarness.USER1.id);
 			expect(after.kind, "kind must be cleared so it is re-derived").to.be.null;
@@ -362,12 +412,12 @@ describe("Auth Routes", function () {
 			// the default CourseController.handleUnknownUser returns null, so there is never a person
 			stub.login = "someoneNotInTheCourse";
 
-			const response = await request(app).get("/authCallback?code=someOAuthCode").set({ host: "localhost:3000" });
+			const response = await callback("someOAuthCode");
 			Log.test("unknown user -> " + response.status + "; location: " + response.headers.location);
 
 			expect(response.status).to.equal(302);
 			expect(response.headers.location, "unknown users land on the invalid screen").to.contain("invalid.html");
-			expect(response.headers["set-cookie"], "and must not be given a session").to.be.undefined;
+			expect(cookieNamed("token", response), "and must not be given a session").to.be.undefined;
 		});
 
 		it("Should report a failed token exchange rather than hanging.", async function () {
@@ -376,17 +426,61 @@ describe("Auth Routes", function () {
 			stub.tokenExchangeSucceeds = false;
 			stub.login = TestHarness.USER1.github;
 
-			const response = await request(app).get("/authCallback?code=expiredCode").set({ host: "localhost:3000" });
+			const response = await callback("expiredCode");
 			Log.test("failed exchange -> " + response.status);
 
 			expect(response.status).to.equal(400);
 			expect(response.text).to.contain("Authentication failed");
 		});
 
+		it("Should send the code and this application's credentials to GitHub's token endpoint.", async function () {
+			stub.login = TestHarness.USER1.github;
+
+			await callback("someOAuthCode");
+
+			const exchange = stub.requests.find((req) => req.url.indexOf("/login/oauth/access_token") === 0);
+			expect(exchange.method).to.equal("POST");
+			const sent = new URLSearchParams(exchange.body);
+			expect(sent.get("code")).to.equal("someOAuthCode");
+			expect(sent.get("client_id")).to.equal(Config.getInstance().getProp(ConfigKey.githubClientId));
+			expect(sent.get("client_secret")).to.equal(Config.getInstance().getProp(ConfigKey.githubClientSecret));
+		});
+
+		it("Should send a callback for a login this browser did not start back to the front page, without calling GitHub.", async function () {
+			// the front page and not an error: this is also what a login left open too long, or started
+			// again in a second tab, looks like, and from the front page it can simply be started again
+			stub.login = TestHarness.USER1.github;
+			const started = await request(app).get("/portal/auth");
+			const state = new URL(started.headers.location).searchParams.get("state");
+			const code = "/authCallback?code=someOAuthCode";
+			const attempts: { [why: string]: { url: string; cookie: string } } = {
+				"no state at all": { url: code, cookie: "" },
+				"a state, but no cookie": { url: code + "&state=" + state, cookie: "" },
+				"a cookie, but no state": { url: code, cookie: "oauthState=" + state },
+				"a state from another browser": { url: code + "&state=" + "0".repeat(64), cookie: "oauthState=" + state },
+			};
+
+			for (const why of Object.keys(attempts)) {
+				const response = await request(app).get(attempts[why].url).set({ host: "localhost:3000", cookie: attempts[why].cookie });
+
+				expect(response.status, why).to.equal(302);
+				expect(response.headers.location, why).to.equal("/");
+				expect(response.headers["set-cookie"], why + ": no session").to.be.undefined;
+			}
+			expect(stub.requests, "nothing was sent to GitHub").to.have.lengthOf(0);
+		});
+
 		it("Should not call GitHub at all when the callback carries no code.", async function () {
-			const response = await request(app).get("/authCallback").set({ host: "localhost:3000" });
+			// a login this browser did start, so it is the missing code that stops it, not the state
+			const started = await request(app).get("/portal/auth");
+			const state = new URL(started.headers.location).searchParams.get("state");
+
+			const response = await request(app)
+				.get("/authCallback?state=" + state)
+				.set({ host: "localhost:3000", cookie: "oauthState=" + state });
 
 			expect(response.status).to.equal(400);
+			expect(cookieNamed("token", response)).to.be.undefined;
 			expect(stub.requests, "no code means nothing to exchange").to.have.lengthOf(0);
 		});
 	});

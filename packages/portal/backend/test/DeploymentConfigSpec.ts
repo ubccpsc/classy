@@ -41,6 +41,46 @@ describe("Deployment configuration", function () {
 	});
 
 	/**
+	 * A plugin's override replaces the base file's database image, so one left behind on an older
+	 * version would start that version on the newer one's data folder, which MongoDB refuses to do.
+	 * CI is included so the tests run against the version a deployment runs.
+	 */
+	it("Should run the same MongoDB version in every compose file and on CI.", function () {
+		const images: { [file: string]: string[] } = {};
+		for (const file of [...composeFiles(), ".circleci/config.yml"]) {
+			// e.g. `image: mongo:8.0.40`, or `- image: mongo:8.0.40` on CI
+			images[file] = fs.readFileSync(root + "/" + file, "utf8").match(/\bimage:\s*\S*mongo\S*/g) ?? [];
+			images[file] = images[file].map((line) => line.replace(/^image:\s*/, ""));
+		}
+		const expected = images["docker-compose.yml"];
+		expect(expected, "setup: the base file names one database image").to.have.length(1);
+		expect(expected[0]).to.match(/^mongo:\d+\.\d+\.\d+$/, "an exact version, not a moving tag");
+		for (const file of Object.keys(images)) {
+			expect(images[file], file).to.deep.equal(expected);
+		}
+	});
+
+	/**
+	 * A bare `mongo` in a documented command means whatever is newest, and a newer server will not
+	 * open a data folder written by an older one.
+	 */
+	it("Should name the deployed MongoDB version in every documented command that starts a database.", function () {
+		const deployed = fs.readFileSync(root + "/docker-compose.yml", "utf8").match(/\bimage:\s*(mongo\S*)/)[1];
+		const commands: string[] = [];
+		for (const file of fs.readdirSync(root + "/docs", { recursive: true }) as string[]) {
+			if (file.endsWith(".md")) {
+				// e.g. `docker run -p 27017:27017 mongo:8.0.40`
+				const found = fs.readFileSync(root + "/docs/" + file, "utf8").match(/docker run [^`\n]*\bmongo\b[^\s`]*/g) ?? [];
+				commands.push(...found.map((command) => file + ": " + command));
+			}
+		}
+		expect(commands, "setup: found the documented commands").to.have.length.greaterThan(3);
+		for (const command of commands) {
+			expect(command.endsWith(" " + deployed), command).to.equal(true);
+		}
+	});
+
+	/**
 	 * AutoTest calls the portal's /portal/at routes on the internal network (BACKEND_URL), and they
 	 * accept the shared AutoTest secret, which can record grades. Nothing outside needs them except
 	 * the grading image routes the admin pages use, so the proxy answers the rest itself.

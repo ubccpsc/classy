@@ -6,8 +6,10 @@ import IREST, { type ClassyRequest } from "@backend/server/IREST";
 import { Auth } from "@backend/Types";
 import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
+import { Secrets } from "@common/Secrets";
 import { AuthTransportPayload, Payload } from "@common/types/PortalTypes";
-import ClientOAuth2 from "client-oauth2";
+import * as cookie from "cookie";
+import * as crypto from "crypto";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import fetch, { RequestInit } from "node-fetch";
 
@@ -16,6 +18,12 @@ import fetch, { RequestInit } from "node-fetch";
  */
 export class AuthRoutes implements IREST {
 	private static ac = new AuthController();
+
+	/**
+	 * The cookie that remembers the state sent to GitHub with a login, so the callback can tell a
+	 * login this browser started from one somebody else is trying to finish in it.
+	 */
+	private static readonly STATE_COOKIE = "oauthState";
 
 	public registerRoutes(server: FastifyInstance): void {
 		Log.info("AuthRoutes::registerRoutes() - start");
@@ -153,25 +161,31 @@ export class AuthRoutes implements IREST {
 	}
 
 	/**
-	 * Requires manual testing w/ live GitHub instance.
+	 * Starts the GitHub OAuth flow: sends the browser to GitHub, which sends it back to
+	 * /authCallback with a code once the person has logged in there.
 	 */
-
-	/* istanbul ignore next */
 	public static getAuth(_req: ClassyRequest, res: FastifyReply): void {
 		Log.trace("AuthRoutes::getAuth(..) - /auth redirect start");
-
 		const config = Config.getInstance();
-		const setup = {
-			clientId: config.getProp(ConfigKey.githubClientId),
-			clientSecret: config.getProp(ConfigKey.githubClientSecret),
-			accessTokenUri: config.getProp(ConfigKey.githubHost) + "/login/oauth/access_token",
-			authorizationUri: config.getProp(ConfigKey.githubHost) + "/login/oauth/authorize",
-			scopes: [""],
-		};
 
-		const githubAuth = new ClientOAuth2(setup);
-		const uri = githubAuth.code.getUri();
-		Log.trace("AuthRoutes::getAuth(..) - /auth uri: " + uri + "; setup: " + JSON.stringify(setup));
+		// GitHub hands the state back on the callback, where it has to match this cookie. Without
+		// it, anyone could send a browser to the callback with a code of their own and leave its
+		// owner logged in as them.
+		const state = crypto.randomBytes(32).toString("hex");
+		// HttpOnly: only the callback needs it. SameSite=Lax: still sent when GitHub redirects the
+		// browser back here. Short-lived: a login takes seconds.
+		const remember = cookie.serialize(AuthRoutes.STATE_COOKIE, state, {
+			httpOnly: true,
+			secure: true,
+			sameSite: "lax",
+			path: "/authCallback",
+			maxAge: 10 * 60,
+		});
+
+		const params = new URLSearchParams({ client_id: config.getProp(ConfigKey.githubClientId), state });
+		const uri = config.getProp(ConfigKey.githubHost) + "/login/oauth/authorize?" + params.toString();
+		Log.trace("AuthRoutes::getAuth(..) - /auth redirecting to: " + config.getProp(ConfigKey.githubHost));
+		res.header("Set-Cookie", remember);
 		res.redirect(uri, 302);
 	}
 
@@ -181,24 +195,30 @@ export class AuthRoutes implements IREST {
 	 * This seems complicated, and is, so you should really think hard over
 	 * a weekend before deciding to make any edits to _anything_ in this method.
 	 *
-	 * Coverage will not happen because of GitHub dependencies.
-	 *
 	 * @param req
 	 * @param res
-	 * @param next
 	 */
-
-	/* istanbul ignore next */
 	public static async authCallback(req: ClassyRequest, res: FastifyReply): Promise<void> {
 		Log.trace("AuthRoutes::authCallback(..) - /authCallback - start");
 
-		try {
-			const redirectOptions = await AuthRoutes.performAuthCallback(req.url, req.headers.host);
+		const expectedState = cookie.parse(req.headers.cookie ?? "")[AuthRoutes.STATE_COOKIE];
+		if (Secrets.matches(req.query.state, expectedState) === false) {
+			// Not a login this browser started; or one it started too long ago to remember, or started
+			// again in another tab. Nobody is logged in, and the front page is where to start again.
+			Log.warn("AuthRoutes::authCallback(..) - /authCallback - state does not match; not logging in");
+			res.redirect("/", 302);
+			return;
+		}
+		// a state is good for one callback: have the browser forget it, however this login ends
+		res.header("Set-Cookie", cookie.serialize(AuthRoutes.STATE_COOKIE, "", { path: "/authCallback", maxAge: 0 }));
 
-			const cookie = redirectOptions.cookie;
-			if (cookie !== null) {
+		try {
+			const redirectOptions = await AuthRoutes.performAuthCallback(req.query.code, req.headers.host);
+
+			const sessionCookie = redirectOptions.cookie;
+			if (sessionCookie !== null) {
 				// this is tricky; need to redirect to the client with a cookie being set on the connection
-				res.header("Set-Cookie", cookie);
+				res.header("Set-Cookie", sessionCookie);
 				Log.trace("AuthRoutes::authCallback(..) - /authCallback - redirect homepage; cookie set");
 			} else {
 				Log.trace("AuthRoutes::authCallback(..) - /authCallback - redirect invalid credentials");
@@ -213,13 +233,7 @@ export class AuthRoutes implements IREST {
 			Log.trace("AuthRoutes::authCallback(..) - /authCallback - redirecting to: " + url);
 			res.redirect(url, 302);
 		} catch (err) {
-			Log.error("AuthRoutes::authCallback(..) - DB; typeof err: " + typeof err + "; err: " + err);
-			if (typeof err === "string" && err.indexOf("incorrect or expired") >= 0) {
-				// just a warning for auth expiry
-				Log.warn("AuthRoutes::authCallback(..) - /authCallback - WARN: " + err);
-			} else {
-				Log.error("AuthRoutes::authCallback(..) - /authCallback - ERROR: " + err);
-			}
+			Log.error("AuthRoutes::authCallback(..) - /authCallback - ERROR: " + err);
 			// NOTE: restify's next(false) just ended the chain without a response, which left
 			// the request hanging until the client timed out. Fastify requires an explicit
 			// reply, so this now closes the request out.
@@ -227,8 +241,38 @@ export class AuthRoutes implements IREST {
 		}
 	}
 
+	/**
+	 * Exchanges the code GitHub sent to the callback for an access token.
+	 *
+	 * @param code
+	 * @returns {Promise<string>} the token; rejects if GitHub does not issue one
+	 */
+	private static async exchangeCode(code: string): Promise<string> {
+		const config = Config.getInstance();
+		if (typeof code !== "string" || code.length === 0) {
+			throw new Error("the callback has no code to exchange");
+		}
+
+		const params = new URLSearchParams({
+			client_id: config.getProp(ConfigKey.githubClientId),
+			client_secret: config.getProp(ConfigKey.githubClientSecret),
+			code: code,
+		});
+		const res = await fetch(config.getProp(ConfigKey.githubHost) + "/login/oauth/access_token", {
+			method: "POST",
+			headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Portal" },
+			body: params.toString(),
+		});
+		const body = await res.json();
+		if (typeof body?.access_token !== "string" || body.access_token.length === 0) {
+			// GitHub answers 200 with an error in the body for a code that is wrong, expired or already used
+			throw new Error("GitHub did not issue a token: " + (body?.error ?? "status " + res.status));
+		}
+		return body.access_token;
+	}
+
 	private static async performAuthCallback(
-		url: string,
+		code: string,
 		host: string
 	): Promise<{
 		cookie: string | null;
@@ -242,26 +286,12 @@ export class AuthRoutes implements IREST {
 
 		// Log.trace("req: " + req + "; res: " + res + "; next: " + next);
 
-		const opts = {
-			clientId: config.getProp(ConfigKey.githubClientId),
-			clientSecret: config.getProp(ConfigKey.githubClientSecret),
-			accessTokenUri: config.getProp(ConfigKey.githubHost) + "/login/oauth/access_token",
-			authorizationUri: config.getProp(ConfigKey.githubHost) + "/login/oauth/authorize",
-			scopes: [""],
-		};
-
-		// not the options themselves: they hold the OAuth client secret
-		Log.trace("AuthRoutes::performAuthCallback(..) - /authCallback - setup; clientId: " + opts.clientId);
-
-		const githubAuth = new ClientOAuth2(opts);
-		let token: string | null;
 		let username: string | null;
 		const uri: string = config.getProp(ConfigKey.githubAPI) + "/user";
-		const user = await githubAuth.code.getToken(url);
+		const token = await AuthRoutes.exchangeCode(code);
 
 		Log.trace("AuthRoutes::performAuthCallback(..) - token acquired");
 
-		token = user.accessToken;
 		const options: RequestInit = {
 			method: "GET",
 			headers: {
@@ -344,10 +374,10 @@ export class AuthRoutes implements IREST {
 			// Secure: never sent over plain HTTP. SameSite=Lax: not sent with requests that other sites' pages
 			// make, but still sent when someone follows a link here, e.g., from a GitHub comment to their run
 			// output (Strict would drop it then). Not HttpOnly: the frontend reads it (App.validateCredentials).
-			const cookie = "token=" + token + "__" + person.id + "; Secure; SameSite=Lax"; // Firefox does not like multiple tokens (line above)
+			const sessionCookie = "token=" + token + "__" + person.id + "; Secure; SameSite=Lax"; // Firefox does not like multiple tokens (line above)
 			Log.trace("AuthRoutes::performAuthCallback(..) - /authCallback - redirect homepage for: " + person.id);
 			return {
-				cookie: cookie,
+				cookie: sessionCookie,
 				hostname: feUrl,
 				pathname: "index.html",
 				port: fePort,
