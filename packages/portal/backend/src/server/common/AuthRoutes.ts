@@ -83,12 +83,11 @@ export class AuthRoutes implements IREST {
 	}
 
 	/**
-	 * Validates the credentials and then removes the authentication either way.
+	 * Removes the authentication, but only for the holder of the token (you can only log yourself out)
 	 *
 	 * NOTE: extracted from getLogout so the handler has a single, statically-known return type;
 	 * the previous inline chain returned a boolean from one .then() and a reply from the next,
-	 * which infers as Promise<unknown>. Behaviour is unchanged: the logout happens regardless of
-	 * whether the credentials were valid.
+	 * which infers as Promise<unknown>.
 	 *
 	 * @param user
 	 * @param token
@@ -97,8 +96,12 @@ export class AuthRoutes implements IREST {
 	private static async performLogout(user: string, token: string): Promise<boolean> {
 		const isValid = await AuthRoutes.ac.isValid(user, token);
 		Log.trace("AuthRoutes::performLogout( " + user + " ) - isValid: " + isValid);
+		if (isValid !== true) {
+			// refusing cannot leave anyone stuck logged in: the frontend clears its own copy of the
+			// credentials
+			return false;
+		}
 
-		// logout either way
 		const ac = new AuthController();
 		return ac.removeAuthentication(user);
 	}
@@ -107,7 +110,7 @@ export class AuthRoutes implements IREST {
 		Log.trace("AuthRoutes::getCredentials(..) - start");
 		const user = req.headers.user;
 		const token = req.headers.token;
-		Log.trace("AuthRoutes::getCredentials(..) - user: " + user + "; token: " + token);
+		Log.trace("AuthRoutes::getCredentials(..) - user: " + user); // never the token: it is the session credential
 
 		let payload: AuthTransportPayload;
 		try {
@@ -196,7 +199,7 @@ export class AuthRoutes implements IREST {
 			if (cookie !== null) {
 				// this is tricky; need to redirect to the client with a cookie being set on the connection
 				res.header("Set-Cookie", cookie);
-				Log.trace("AuthRoutes::authCallback(..) - /authCallback - redirect homepage; cookie: " + cookie);
+				Log.trace("AuthRoutes::authCallback(..) - /authCallback - redirect homepage; cookie set");
 			} else {
 				Log.trace("AuthRoutes::authCallback(..) - /authCallback - redirect invalid credentials");
 			}
@@ -224,7 +227,6 @@ export class AuthRoutes implements IREST {
 		}
 	}
 
-	/* istanbul ignore next */
 	private static async performAuthCallback(
 		url: string,
 		host: string
@@ -248,7 +250,8 @@ export class AuthRoutes implements IREST {
 			scopes: [""],
 		};
 
-		Log.trace("AuthRoutes::performAuthCallback(..) - /authCallback - setup: " + JSON.stringify(opts));
+		// not the options themselves: they hold the OAuth client secret
+		Log.trace("AuthRoutes::performAuthCallback(..) - /authCallback - setup; clientId: " + opts.clientId);
 
 		const githubAuth = new ClientOAuth2(opts);
 		let token: string | null;
@@ -338,8 +341,11 @@ export class AuthRoutes implements IREST {
 
 			// this is tricky; need to redirect to the client with a cookie being set on the connection
 			// only header method that worked for me
-			const cookie = "token=" + token + "__" + person.id; // Firefox does not like multiple tokens (line above)
-			Log.trace("AuthRoutes::performAuthCallback(..) - /authCallback - redirect homepage; cookie: " + cookie);
+			// Secure: never sent over plain HTTP. SameSite=Lax: not sent with requests that other sites' pages
+			// make, but still sent when someone follows a link here, e.g., from a GitHub comment to their run
+			// output (Strict would drop it then). Not HttpOnly: the frontend reads it (App.validateCredentials).
+			const cookie = "token=" + token + "__" + person.id + "; Secure; SameSite=Lax"; // Firefox does not like multiple tokens (line above)
+			Log.trace("AuthRoutes::performAuthCallback(..) - /authCallback - redirect homepage for: " + person.id);
 			return {
 				cookie: cookie,
 				hostname: feUrl,

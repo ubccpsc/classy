@@ -1,5 +1,6 @@
 import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
+import { Secrets } from "@common/Secrets";
 
 import { Person, PersonKind } from "../Types";
 import { DatabaseController } from "./DatabaseController";
@@ -147,7 +148,7 @@ export class AuthController {
 	}
 
 	private isLocalRequest(token: string): boolean {
-		return Config.getInstance().getProp(ConfigKey.autotestSecret) === token;
+		return Secrets.matches(token, Config.getInstance().getProp(ConfigKey.autotestSecret));
 	}
 
 	private async verifyToken(personId: string, token: string): Promise<boolean> {

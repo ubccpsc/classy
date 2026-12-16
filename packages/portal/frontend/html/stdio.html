@@ -4,10 +4,17 @@
     <meta charset="UTF-8">
     <title>Classy - Container Output Viewer</title>
 
+    <!-- The SVG is what modern browsers use; the .ico carries 16/32/48 for the rest, and is
+         also what a browser fetches by convention when no link tag is present at all. Absolute
+         hrefs: pages served from html/{NAME}/ would otherwise look for these beside themselves. -->
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="alternate icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+
     <!-- Onsen !-->
-    <link rel="stylesheet" href="https://unpkg.com/onsenui/css/onsenui.css">
-    <link rel="stylesheet" href="https://unpkg.com/onsenui/css/onsen-css-components.min.css">
-    <script src="https://unpkg.com/onsenui/js/onsenui.min.js"></script>
+    <link rel="stylesheet" href="https://unpkg.com/onsenui@2.12.2/css/onsenui.css" integrity="sha384-PF4EYIgbISjKmNOPqyOV/xTQrPbhXmCYrjEiHJ32ZhmCviLPbdDjOCIrqdS3ETcS" crossorigin="anonymous">
+    <link rel="stylesheet" href="https://unpkg.com/onsenui@2.12.2/css/onsen-css-components.min.css" integrity="sha384-pC8ntxB+IDSbYn0Ewg/fmkLhxTiDrzuC74KaNH5dKLv/InpFZs1N1Aeewy0MpMHf" crossorigin="anonymous">
+    <script src="https://unpkg.com/onsenui@2.12.2/js/onsenui.min.js" integrity="sha384-RnZxel2AReNHKaxrJ3uMjyMg16SqSD7KvX0s77Qe8R4Wzx91GcZdl3vuELwSwS6k" crossorigin="anonymous"></script>
     <link rel="stylesheet" href="style.css">
 </head>
 
@@ -27,7 +34,7 @@
     </div>
 </ons-page>
 
-<script type="text/javascript" src="https://cdnjs.cloudflare.com/ajax/libs/ace/1.4.1/ace.js"></script>
+<script type="text/javascript" src="https://cdnjs.cloudflare.com/ajax/libs/ace/1.4.1/ace.js" integrity="sha384-XfNdKG/1xNYX28y9KoIS1kyVjlQu0rQuixxvPLIdpwNGCWuGv2Uuay2vKum1ANYq" crossorigin="anonymous"></script>
 <script>
     window.addEventListener("load", function () {
         // HOST: set to '/' in production,

@@ -3,13 +3,15 @@ import "mocha";
 
 import { DatabaseController } from "@backend/controllers/DatabaseController";
 import BackendServer from "@backend/server/BackendServer";
+import { PersonKind } from "@backend/Types";
 import Config, { ConfigKey } from "@common/Config";
 
-import Log from "@common/Log";
+import Log, { LogLevel } from "@common/Log";
 import { TestHarness } from "@common/TestHarness";
 import { AuthTransportPayload } from "@common/types/PortalTypes";
 import type * as http from "http";
 import request from "supertest";
+import { StubGitHubService } from "./StubGitHubService";
 
 describe("Auth Routes", function () {
 	let app: http.Server = null; // fastify exposes the raw Node server; supertest attaches to that
@@ -69,19 +71,62 @@ describe("Auth Routes", function () {
 	});
 
 	it("Should answer a CORS preflight with the headers the frontend needs.", async function () {
-		const response = await request(app)
-			.options("/portal/getCredentials")
-			.set({ origin: "https://localhost", "access-control-request-method": "GET" });
+		const origin = Config.getInstance().getProp(ConfigKey.publichostname);
+		const response = await request(app).options("/portal/getCredentials").set({ origin: origin, "access-control-request-method": "GET" });
 		Log.test("preflight -> " + response.status + "; headers: " + JSON.stringify(response.headers));
 
 		expect(response.status).to.equal(204);
 		expect(response.headers["access-control-allow-credentials"]).to.equal("true");
-		expect(response.headers["access-control-allow-origin"]).to.equal("https://localhost");
+		expect(response.headers["access-control-allow-origin"]).to.equal(origin);
 
 		// the frontend sends user/token headers on every call, so they must be allowed through
 		expect(response.headers["access-control-allow-headers"]).to.contain("user");
 		expect(response.headers["access-control-allow-headers"]).to.contain("token");
 		expect(response.headers["access-control-allow-methods"]).to.contain("GET");
+	});
+
+	it("Should not let a page on another origin make credentialed requests.", async function () {
+		// even another ubc.ca host: it counts as the same site, so the browser attaches the portal's cookie
+		// to the requests its pages make here
+		const origin = "https://elsewhere.ubc.ca";
+		const preflight = await request(app)
+			.options("/portal/admin/course")
+			.set({ origin: origin, "access-control-request-method": "POST", "access-control-request-headers": "user,token" });
+		const read = await request(app).get("/portal/config").set({ origin: origin });
+
+		for (const response of [preflight, read]) {
+			expect(response.headers["access-control-allow-origin"]).to.be.undefined;
+		}
+	});
+
+	/**
+	 * Everything logged while `action` runs, with logging at its most detailed.
+	 */
+	async function logged(action: () => Promise<unknown>): Promise<string> {
+		const level = Log.Level;
+		// biome-ignore lint/suspicious/noConsole: console is where Log writes, so it is what is captured
+		const original = console.log;
+		const lines: string[] = [];
+		Log.Level = LogLevel.TRACE;
+		console.log = (...parts: any[]): void => {
+			lines.push(parts.join(" "));
+		};
+		try {
+			await action();
+		} finally {
+			console.log = original;
+			Log.Level = level;
+		}
+		return lines.join("\n");
+	}
+
+	it("Should not write a caller's session token to the log.", async function () {
+		const output = await logged(() =>
+			request(app).get("/portal/getCredentials").set({ user: TestHarness.USER1.id, token: "a-session-token-to-keep-private" })
+		);
+
+		expect(output, "setup: the request was logged").to.contain("AuthRoutes::getCredentials");
+		expect(output).to.not.contain("a-session-token-to-keep-private");
 	});
 
 	it("Should be able to get some credentials for an admin.", async function () {
@@ -179,63 +224,22 @@ describe("Auth Routes", function () {
 		expect(body.success).to.not.be.undefined;
 	}).timeout(TestHarness.TIMEOUT);
 
-	/**
-	 * This one is a bit controversial:
-	 *
-	 * While this means students _could_ log each other out, it also means that we
-	 * do not get into states where people cannot log out on their own. Better safe
-	 * than sorry in this dimension.
-	 */
-	it("Should be able to logout even if token is bad.", async function () {
+	it("Should not log a user out without their token.", async function () {
 		const dc: DatabaseController = DatabaseController.getInstance();
-
-		// make sure there is a token to logout
 		await dc.writeAuth({ personId: TestHarness.USER1.id, token: "testtoken" });
 
-		const auth = await dc.getAuth(TestHarness.USER1.id);
-		expect(auth).to.not.be.null;
-
-		let response = null;
-		let body: AuthTransportPayload;
 		const url = "/portal/logout";
-		try {
-			Log.test("Making undefined token request");
-			// undefined token
-			response = await request(app).get(url).set("user", auth.personId);
-			Log.test("Response received");
-			body = response.body;
-		} catch (err) {
-			Log.test("ERROR: " + err);
+		const noToken = await request(app).get(url).set("user", TestHarness.USER1.id);
+		const wrongToken = await request(app).get(url).set("user", TestHarness.USER1.id).set("token", "nottesttoken");
+
+		for (const response of [noToken, wrongToken]) {
+			expect(response.status).to.equal(400);
+			expect(response.body.failure).to.not.be.undefined;
 		}
-		Log.test("checking assertions on: response");
-
-		Log.test(response.status + " -> " + JSON.stringify(body));
-		expect(response.status).to.equal(200);
-		expect(body.success).to.not.be.undefined;
-
-		try {
-			Log.test("Making null token request");
-			// null token
-			response = await request(app).get(url).set("user", auth.personId).set("token", null);
-			Log.test("Response received");
-			body = response.body;
-		} catch (err) {
-			Log.test("ERROR: " + err);
-		}
-		Log.test("checking assertions on: response");
-
-		Log.test(response.status + " -> " + JSON.stringify(body));
-		expect(response.status).to.equal(200);
-		expect(body.success).to.not.be.undefined;
+		const auth = await dc.getAuth(TestHarness.USER1.id);
+		expect(auth?.token, "the session should still be there").to.equal("testtoken");
 	}).timeout(TestHarness.TIMEOUT);
 
-	/**
-	 * This one is a bit controversial:
-	 *
-	 * While this means students _could_ log each other out, it also means that we
-	 * do not get into states where people cannot log out on their own. Better safe
-	 * than sorry in this dimension.
-	 */
 	it("Should fail to logout if user is bad.", async function () {
 		const dc: DatabaseController = DatabaseController.getInstance();
 
@@ -278,4 +282,112 @@ describe("Auth Routes", function () {
 		expect(response.status).to.equal(400);
 		expect(body.failure).to.not.be.undefined;
 	}).timeout(TestHarness.TIMEOUT);
+
+	describe("the OAuth callback", function () {
+		// AuthRoutes.performAuthCallback exchanges the code for a token and then reads the GitHub
+		// username, so with nothing listening only its failure path could ever run. StubGitHubService
+		// stands in for both endpoints, which makes the whole login flow testable offline -- including
+		// the kind reset, which nothing else pins.
+		const stub = new StubGitHubService();
+		const dc = DatabaseController.getInstance();
+
+		before(async function () {
+			await stub.start();
+		});
+
+		after(async function () {
+			await stub.stop();
+		});
+
+		beforeEach(function () {
+			stub.reset();
+		});
+
+		it("Should exchange the code and set a session cookie for a registered user.", async function () {
+			stub.login = TestHarness.USER1.github;
+
+			const response = await request(app).get("/authCallback?code=someOAuthCode").set({ host: "localhost:3000" });
+			Log.test("callback -> " + response.status + "; cookie: " + response.headers["set-cookie"]);
+
+			expect(response.status, "a successful login redirects").to.equal(302);
+
+			// the frontend reads "<token>__<user>" back out of this cookie
+			const cookie = String(response.headers["set-cookie"]);
+			expect(cookie).to.contain(stub.accessToken);
+			expect(cookie).to.contain("__" + TestHarness.USER1.id);
+
+			// and the token is persisted, or every later request would be unauthenticated
+			const auth = await dc.getAuth(TestHarness.USER1.id);
+			expect(auth, "an Auth record must be written").to.not.be.null;
+			expect(auth.token).to.equal(stub.accessToken);
+		});
+
+		it("Should not write the new session's token, or the OAuth client secret, to the log.", async function () {
+			stub.login = TestHarness.USER1.github;
+
+			const output = await logged(() => request(app).get("/authCallback?code=someOAuthCode").set({ host: "localhost:3000" }));
+
+			expect(output, "setup: the login was logged").to.contain("AuthRoutes::performAuthCallback");
+			expect(output).to.not.contain(stub.accessToken);
+			expect(output).to.not.contain(Config.getInstance().getProp(ConfigKey.githubClientSecret));
+		});
+
+		it("Should set a session cookie that is sent over HTTPS only, and not with other sites' requests.", async function () {
+			stub.login = TestHarness.USER1.github;
+
+			const response = await request(app).get("/authCallback?code=someOAuthCode").set({ host: "localhost:3000" });
+
+			const cookie = String(response.headers["set-cookie"]);
+			expect(cookie).to.match(/;\s*Secure(;|$)/);
+			expect(cookie).to.match(/;\s*SameSite=Lax(;|$)/);
+		});
+
+		it("Should reset the person's kind on login.", async function () {
+			// AuthRoutes deliberately clears kind ("forces update of user role on login") so
+			// AuthController.personPrivileged re-derives it from GitHub team membership. Everything
+			// that reads kind depends on this happening, and nothing tested it: the grades page's
+			// Kind column shows blank for exactly this window.
+			const before = await dc.getPerson(TestHarness.USER1.id);
+			before.kind = PersonKind.STUDENT;
+			await dc.writePerson(before);
+
+			stub.login = TestHarness.USER1.github;
+			await request(app).get("/authCallback?code=someOAuthCode").set({ host: "localhost:3000" });
+
+			const after = await dc.getPerson(TestHarness.USER1.id);
+			expect(after.kind, "kind must be cleared so it is re-derived").to.be.null;
+		});
+
+		it("Should send an unregistered GitHub user to the invalid page, with no session.", async function () {
+			// the default CourseController.handleUnknownUser returns null, so there is never a person
+			stub.login = "someoneNotInTheCourse";
+
+			const response = await request(app).get("/authCallback?code=someOAuthCode").set({ host: "localhost:3000" });
+			Log.test("unknown user -> " + response.status + "; location: " + response.headers.location);
+
+			expect(response.status).to.equal(302);
+			expect(response.headers.location, "unknown users land on the invalid screen").to.contain("invalid.html");
+			expect(response.headers["set-cookie"], "and must not be given a session").to.be.undefined;
+		});
+
+		it("Should report a failed token exchange rather than hanging.", async function () {
+			// an expired or replayed code; restify used to end the chain without replying, leaving
+			// the request open until the client timed out
+			stub.tokenExchangeSucceeds = false;
+			stub.login = TestHarness.USER1.github;
+
+			const response = await request(app).get("/authCallback?code=expiredCode").set({ host: "localhost:3000" });
+			Log.test("failed exchange -> " + response.status);
+
+			expect(response.status).to.equal(400);
+			expect(response.text).to.contain("Authentication failed");
+		});
+
+		it("Should not call GitHub at all when the callback carries no code.", async function () {
+			const response = await request(app).get("/authCallback").set({ host: "localhost:3000" });
+
+			expect(response.status).to.equal(400);
+			expect(stub.requests, "no code means nothing to exchange").to.have.lengthOf(0);
+		});
+	});
 });

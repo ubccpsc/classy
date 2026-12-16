@@ -12,6 +12,7 @@ import Log from "@common/Log";
 import { TestHarness } from "@common/TestHarness";
 import { ConfigTransportPayload, Payload, TeamFormationTransport } from "@common/types/PortalTypes";
 import type * as http from "http";
+import { get as httpGet } from "http";
 import request from "supertest";
 
 describe("General Routes", function () {
@@ -19,9 +20,9 @@ describe("General Routes", function () {
 
 	let server: BackendServer = null;
 
-	let ADMINRESOURCEPATH = null;
-	let STAFFRESOURCEPATH = null;
-	let STUDENTRESOURCEPATH = null;
+	let ADMINRESOURCEPATH: string = null;
+	let STAFFRESOURCEPATH: string = null;
+	let STUDENTRESOURCEPATH: string = null;
 
 	before(async () => {
 		Log.test("GeneralRoutes::before - start");
@@ -50,6 +51,10 @@ describe("General Routes", function () {
 		fName = STUDENTRESOURCEPATH + "file.json";
 		Log.test("GeneralRoutes::before - Creating file: " + fName);
 		fs.outputJsonSync(fName, { for: "student" });
+		// TESTID is a run of a commit in REPONAME1, which USER1 is on (and USER3 is not)
+		await DatabaseController.getInstance().writeResult(
+			TestHarness.createResult(TestHarness.DELIVID0, TestHarness.REPONAME1, [TestHarness.USER1.id], 50, "TESTID")
+		);
 
 		// NOTE: need to start up server WITHOUT HTTPS for testing or strange errors crop up
 		DatabaseController.getInstance(); // just get this done at the start
@@ -339,7 +344,8 @@ describe("General Routes", function () {
 
 		let response = null;
 		let body: Payload;
-		const url = "/portal/resource/INVALIDID/student/NONEXISTENT/FILE.txt";
+		// a run of USER1's own repository (see before), so what is missing is the file
+		const url = "/portal/resource/TESTID/student/NONEXISTENT/FILE.txt";
 		try {
 			Log.test("Making request");
 			response = await request(app).get(url).set("user", auth.personId).set("token", auth.token);
@@ -351,6 +357,16 @@ describe("General Routes", function () {
 
 		Log.test(response.status + " -> " + JSON.stringify(body));
 		expect(response.status).to.equal(404);
+
+		// the page explains the likely cause (an archived run) and how to get a new report; the
+		// lstat error it used to send, with the server's filesystem path in it, is not shown
+		expect(response.headers["content-type"]).to.contain("text/html");
+		expect(response.text).to.contain("Report not found");
+		expect(response.text).to.contain("archived");
+		expect(response.text).to.contain("fresh report");
+		expect(response.text).to.contain("/TESTID/student/NONEXISTENT/FILE.txt");
+		expect(response.text).to.not.contain("ENOENT");
+		expect(response.text).to.not.contain(Config.getInstance().getProp(ConfigKey.persistDir));
 	});
 
 	it("Student should be able to get get a student resource.", async function () {
@@ -386,6 +402,26 @@ describe("General Routes", function () {
 		expect(response.headers["access-control-allow-origin"]).to.equal("*");
 	});
 
+	it("Students should not be able to get the student resources of another repository's run.", async function () {
+		// TESTID graded a commit of REPONAME1 (see before); USER3 is a student on another team
+		await DatabaseController.getInstance().writeAuth({ personId: TestHarness.USER3.id, token: "user3token" });
+
+		const url = "/portal/resource/TESTID/student/file.json";
+		const response = await request(app).get(url).set("user", TestHarness.USER3.id).set("token", "user3token");
+		expect(response.status).to.equal(401);
+	});
+
+	it("Admins should be able to get the student resources of any run.", async function () {
+		// ADMIN1 is on no team, so this is allowed by role, not by ownership
+		const auth = await DatabaseController.getInstance().getAuth(TestHarness.ADMIN1.id);
+		const response = await request(app)
+			.get("/portal/resource/TESTID/student/file.json")
+			.set("user", auth.personId)
+			.set("token", auth.token);
+		expect(response.status).to.equal(200);
+		expect(JSON.parse(response.text).for).to.equal("student");
+	});
+
 	it("Student should be able to get get a student resource directory.", async function () {
 		const dc: DatabaseController = DatabaseController.getInstance();
 
@@ -413,6 +449,48 @@ describe("General Routes", function () {
 		expect(body, "directory listing body was empty").to.be.a("string").with.length.greaterThan(0);
 	});
 
+	it("Should list file names in a directory as text, not as markup.", async function () {
+		// student code names the files in its output, and a name must show as a name: neither one
+		// may become an element of the page or end the link's attribute
+		const names = ["<img src=x onerror=alert(1)>.txt", 'x" onmouseover="alert(1).txt'];
+		for (const name of names) {
+			fs.outputFileSync(STUDENTRESOURCEPATH + name, "x");
+		}
+		try {
+			const auth = await DatabaseController.getInstance().getAuth(TestHarness.USER1.id);
+			const response = await request(app).get("/portal/resource/TESTID/student/").set("user", auth.personId).set("token", auth.token);
+
+			expect(response.status).to.equal(200);
+			expect(response.text, "a file name became an element").to.not.contain("<img");
+			expect(response.text, "a file name closed the link's attribute").to.not.contain('" onmouseover="');
+			expect(response.text, "the names are still listed").to.contain("&lt;img src=x onerror=alert(1)&gt;.txt");
+			expect(response.text).to.contain("x&quot; onmouseover=&quot;alert(1).txt");
+		} finally {
+			for (const name of names) {
+				fs.removeSync(STUDENTRESOURCEPATH + name);
+			}
+		}
+	});
+
+	it("Should serve run output so that nothing in it can run as a page of the portal.", async function () {
+		// student code writes these files, and they are served from the portal's own origin with no
+		// content type, so a browser renders one that looks like HTML as a page
+		const file = STUDENTRESOURCEPATH + "looks-like-a-page.txt";
+		fs.outputFileSync(file, "<script>alert(1)</script>");
+		try {
+			const auth = await DatabaseController.getInstance().getAuth(TestHarness.USER1.id);
+			for (const url of ["/portal/resource/TESTID/student/looks-like-a-page.txt", "/portal/resource/TESTID/student/"]) {
+				const response = await request(app).get(url).set("user", auth.personId).set("token", auth.token);
+				const policy: string = response.headers["content-security-policy"] ?? "";
+				expect(response.status, url).to.equal(200);
+				expect(policy, url).to.match(/\bsandbox\b/);
+				expect(policy, url).to.not.contain("allow-scripts");
+			}
+		} finally {
+			fs.removeSync(file);
+		}
+	});
+
 	it("Admin should be able to get get an admin resource.", async function () {
 		const dc: DatabaseController = DatabaseController.getInstance();
 
@@ -436,6 +514,69 @@ describe("General Routes", function () {
 		expect(response.status).to.equal(200);
 		expect(body.for).to.not.be.undefined;
 		expect(body.for).to.equal("admin");
+	});
+
+	/**
+	 * Run directories are written by student code in the grading container, and the portal reads
+	 * them with its own permissions. A link planted there, or a `..` in the address, must not
+	 * reach anything but the file the path literally names.
+	 */
+	describe("resource paths", function () {
+		const SECRET = "not for students";
+		let secretFile: string;
+
+		before(function () {
+			// outside runs/, where the portal's .env, the database files and backups live
+			secretFile = Config.getInstance().getProp(ConfigKey.persistDir) + "/resourcePathsSpecSecret.txt";
+			fs.outputFileSync(secretFile, SECRET);
+			fs.ensureSymlinkSync(secretFile, STUDENTRESOURCEPATH + "outside.txt");
+			fs.ensureSymlinkSync(STAFFRESOURCEPATH + "file.json", STUDENTRESOURCEPATH + "staffcopy.json");
+		});
+
+		after(function () {
+			fs.removeSync(STUDENTRESOURCEPATH + "outside.txt");
+			fs.removeSync(STUDENTRESOURCEPATH + "staffcopy.json");
+			fs.removeSync(secretFile);
+		});
+
+		/**
+		 * GET a resource as a student, with the path sent exactly as written: supertest would tidy
+		 * '..' out of it first, and an attacker's client would not.
+		 */
+		async function studentGet(resource: string): Promise<{ status: number; text: string }> {
+			const auth = await DatabaseController.getInstance().getAuth(TestHarness.USER1.id);
+			const options = {
+				port: (app.address() as any).port,
+				path: "/portal/resource" + resource,
+				headers: { user: auth.personId, token: auth.token },
+			};
+			return new Promise((resolve, reject) => {
+				httpGet(options, (res) => {
+					let text = "";
+					res.on("data", (chunk) => (text += chunk));
+					res.on("end", () => resolve({ status: res.statusCode, text: text }));
+				}).on("error", reject);
+			});
+		}
+
+		it("Should not follow a link in student output to a file outside the runs directory.", async function () {
+			const response = await studentGet("/TESTID/student/outside.txt");
+			expect(response.text).to.not.contain(SECRET);
+			expect(response.status).to.equal(404);
+		});
+
+		it("Should not follow a link in student output to staff output.", async function () {
+			// a check that only kept reads inside runs/ would pass the test above, but not this one
+			const response = await studentGet("/TESTID/student/staffcopy.json");
+			expect(response.text).to.not.contain('"staff"');
+			expect(response.status).to.equal(404);
+		});
+
+		it("Should judge a path with '..' by where it leads, not by the folder it passes through.", async function () {
+			const response = await studentGet("/TESTID/student/../staff/file.json");
+			expect(response.text).to.not.contain('"staff"');
+			expect(response.status).to.equal(401);
+		});
 	});
 
 	// it.only("Staff should be able to get get a staff resource.", async function() {
@@ -578,6 +719,24 @@ describe("General Routes", function () {
 		expect(response.status).to.equal(400);
 		expect(body.failure).to.not.be.undefined;
 		expect(body.failure.message).to.contain("duplicate");
+	});
+
+	it("Should reject a team request whose githubIds are not strings.", async function () {
+		// Regression: req.body is cast to TeamFormationTransport and each githubId flowed into
+		// readSingleRecord({ githubId }) unvalidated, so an object here is a Mongo operator that
+		// matched an arbitrary classmate and put them on the caller's team.
+		const dc: DatabaseController = DatabaseController.getInstance();
+		const auth = await dc.getAuth(TestHarness.USER1.id);
+		expect(auth).to.not.be.null;
+
+		const teamReq: any = { delivId: TestHarness.DELIVID0, githubIds: [{ $ne: null }] };
+		const response = await request(app).post("/portal/team").send(teamReq).set({ user: auth.personId, token: auth.token });
+		const body: Payload = response.body;
+		Log.test("operator in githubIds: " + response.status + " -> " + JSON.stringify(body));
+
+		expect(response.status).to.equal(400);
+		expect(body.success).to.be.undefined;
+		expect(body.failure.message).to.contain("malformed");
 	});
 
 	it("Should not be able to form a team with invalid credentials.", async function () {

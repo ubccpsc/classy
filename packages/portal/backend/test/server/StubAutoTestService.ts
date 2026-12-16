@@ -20,7 +20,7 @@ export class StubAutoTestService {
 	/**
 	 * Every request the routes forwarded, in order. Assertions about *what* was proxied go here.
 	 */
-	public readonly requests: Array<{ method: string; url: string; body: string }> = [];
+	public readonly requests: Array<{ method: string; url: string; body: string; headers: http.IncomingHttpHeaders }> = [];
 
 	/**
 	 * How many `GET /status` health checks have arrived.
@@ -40,6 +40,13 @@ export class StubAutoTestService {
 	 */
 	public status = 200;
 	public body: any = {};
+
+	/**
+	 * When set, the answer is streamed: each chunk is written on its own, a moment apart, and the
+	 * connection is then closed. This is how AutoTest answers a Docker image build (the build log
+	 * arrives as it is produced), and the route under test pipes that stream to the browser.
+	 */
+	public stream: string[] | null = null;
 
 	private server: http.Server = null;
 	private realUrl: string = null;
@@ -61,8 +68,22 @@ export class StubAutoTestService {
 					return;
 				}
 
-				this.requests.push({ method: req.method, url: req.url, body: raw });
+				this.requests.push({ method: req.method, url: req.url, body: raw, headers: req.headers });
 				Log.test("StubAutoTestService - " + req.method + " " + req.url + " -> " + this.status);
+				if (this.stream !== null) {
+					res.writeHead(this.status, { "Content-Type": "application/octet-stream" });
+					const chunks = this.stream.slice();
+					const writeNext = () => {
+						if (chunks.length === 0) {
+							res.end();
+							return;
+						}
+						res.write(chunks.shift());
+						setTimeout(writeNext, 20);
+					};
+					writeNext();
+					return;
+				}
 				res.writeHead(this.status, { "Content-Type": "application/json" });
 				res.end(JSON.stringify(this.body));
 			});
@@ -93,7 +114,7 @@ export class StubAutoTestService {
 	/**
 	 * The single request made since the last reset; fails loudly if there was not exactly one.
 	 */
-	public onlyRequest(): { method: string; url: string; body: string } {
+	public onlyRequest(): { method: string; url: string; body: string; headers: http.IncomingHttpHeaders } {
 		if (this.requests.length !== 1) {
 			throw new Error("StubAutoTestService: expected exactly one request, saw " + this.requests.length);
 		}
@@ -104,6 +125,7 @@ export class StubAutoTestService {
 		this.requests.length = 0;
 		this.status = 200;
 		this.body = {};
+		this.stream = null;
 		// healthChecks is deliberately NOT reset: it is cumulative background noise, not per-test state
 	}
 

@@ -4,8 +4,7 @@ import { GradesController } from "@backend/controllers/GradesController";
 import { PersonController } from "@backend/controllers/PersonController";
 import { AuditLabel, Deliverable, Grade } from "@backend/Types";
 import Log from "@common/Log";
-import parse from "csv-parse";
-// import {parse} from "csv-parse";
+import { parse } from "csv-parse";
 import * as fs from "fs";
 
 /**

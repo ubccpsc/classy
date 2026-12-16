@@ -3,12 +3,14 @@ import * as fs from "fs-extra";
 import "mocha";
 
 import { DatabaseController } from "@backend/controllers/DatabaseController";
+import { Factory } from "@backend/Factory";
 import BackendServer from "@backend/server/BackendServer";
 
 import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
 import { TestHarness } from "@common/TestHarness";
 import { AutoTestAuthPayload, AutoTestConfigPayload, AutoTestGradeTransport, ClassyConfigurationPayload } from "@common/types/PortalTypes";
+import { WebhookSignature } from "@common/WebhookSignature";
 import type * as http from "http";
 import request from "supertest";
 
@@ -127,8 +129,16 @@ describe("AutoTest Routes", function () {
 		// Classy's config at itself, so this works the same on a dev machine and on CI.
 		const stub = new StubAutoTestService();
 
+		// NOTE: real credentials, as the admin UI sends them: a Person.id and that person's token.
+		// These routes used to look only at the `user` header, so the tests did too.
+		const admin = { user: TestHarness.ADMIN1.id, token: TestHarness.REALTOKEN };
+		const student = { user: TestHarness.USER1.id, token: TestHarness.REALTOKEN };
+		const staff = { user: TestHarness.STAFF1.id, token: "staffTokenFor_AutoTestRoutesSpec" };
+		const secret = (): string => Config.getInstance().getProp(ConfigKey.autotestSecret);
+
 		before(async function () {
 			await stub.start();
+			await DatabaseController.getInstance().writeAuth({ personId: staff.user, token: staff.token });
 		});
 
 		after(async function () {
@@ -137,6 +147,24 @@ describe("AutoTest Routes", function () {
 
 		beforeEach(function () {
 			stub.reset();
+		});
+
+		it("Should forward the ?filters= query the admin UI sends.", async function () {
+			// Both callers build "/portal/at/docker/images?filters=" + JSON.stringify({reference:["grader"]}),
+			// and getDockerImages forwards req.url with only the "/portal/at" prefix stripped. Nothing
+			// asserted the query survived that rewrite -- if it were dropped, the UI would silently
+			// list every image on the host instead of just the graders.
+			const filters = JSON.stringify({ reference: ["grader"] });
+			stub.body = [];
+
+			const response = await request(app)
+				.get("/portal/at/docker/images?filters=" + encodeURIComponent(filters))
+				.set(admin);
+
+			expect(response.status).to.equal(200);
+			const forwarded = stub.onlyRequest();
+			expect(forwarded.url, "the /portal/at prefix is stripped").to.match(/^\/docker\/images\?/);
+			expect(decodeURIComponent(forwarded.url), "the filters query must reach AutoTest intact").to.contain(filters);
 		});
 
 		it("Should not count the AutoTest health poll as a forwarded request.", async function () {
@@ -170,7 +198,7 @@ describe("AutoTest Routes", function () {
 			await fetch(url, { method: "GET" });
 
 			stub.body = { deleted: true };
-			const response = await request(app).delete("/portal/at/docker/image/d0-latest").set({ user: TestHarness.ADMIN1.github });
+			const response = await request(app).delete("/portal/at/docker/image/d0-latest").set(admin);
 
 			expect(response.status).to.equal(200);
 			const forwarded = stub.onlyRequest();
@@ -179,7 +207,7 @@ describe("AutoTest Routes", function () {
 
 		it("Should refuse to list Docker images for a student.", async function () {
 			// the Docker endpoints are admin-only, and nothing exercised that check
-			const response = await request(app).get("/portal/at/docker/images").set({ user: TestHarness.USER1.github });
+			const response = await request(app).get("/portal/at/docker/images").set(student);
 			Log.test("student list -> " + response.status);
 
 			expect(response.status).to.equal(401);
@@ -187,17 +215,120 @@ describe("AutoTest Routes", function () {
 		});
 
 		it("Should refuse to list Docker images for an unknown user.", async function () {
-			const response = await request(app).get("/portal/at/docker/images").set({ user: "userThatDoesNotExist" });
+			const response = await request(app).get("/portal/at/docker/images").set({ user: "userThatDoesNotExist", token: "anything" });
 			Log.test("unknown user list -> " + response.status);
 
-			expect(response.status).to.equal(400);
+			expect(response.status).to.equal(401);
 			expect(stub.requests).to.have.lengthOf(0);
+		});
+
+		/**
+		 * The three image routes start builds on the host's Docker daemon, list its images and
+		 * delete them. They are admin-only, and "admin" means what it means on every other admin
+		 * route: a user AND that user's token. They used to check the `user` header alone, so
+		 * naming an admin was enough.
+		 */
+		describe("who may use the image routes", function () {
+			const build = { tag: "grader", remote: "https://example.com/grader.git", file: "Dockerfile" };
+
+			function attempts(headers: { [name: string]: string }): Array<[string, () => request.Test]> {
+				return [
+					["list", () => request(app).get("/portal/at/docker/images").set(headers)],
+					["build", () => postBuild(headers, build)],
+					["delete", () => request(app).delete("/portal/at/docker/image/d0-latest").set(headers)],
+				];
+			}
+
+			async function expectRefused(who: string, headers: { [name: string]: string }): Promise<void> {
+				for (const [what, attempt] of attempts(headers)) {
+					stub.reset();
+					const response = await attempt();
+					Log.test(who + " " + what + " -> " + response.status);
+					expect(response.status, who + ": " + what).to.equal(401);
+					expect(stub.requests, who + ": " + what + " must not reach AutoTest").to.have.lengthOf(0);
+				}
+			}
+
+			it("Should refuse a caller who names an admin but has no token.", async function () {
+				await expectRefused("admin id, no token", { user: TestHarness.ADMIN1.id });
+				await expectRefused("admin github id, no token", { user: TestHarness.ADMIN1.github });
+			});
+
+			it("Should refuse a caller who names an admin with the wrong token.", async function () {
+				await expectRefused("admin, wrong token", { user: TestHarness.ADMIN1.id, token: "not-the-admins-token" });
+				await expectRefused("admin github id, wrong token", { user: TestHarness.ADMIN1.github, token: "not-the-admins-token" });
+			});
+
+			it("Should refuse a caller with no credentials at all.", async function () {
+				await expectRefused("anonymous", {});
+			});
+
+			it("Should refuse a student and a staff member who are properly logged in.", async function () {
+				await expectRefused("student", student);
+				await expectRefused("staff", staff);
+			});
+
+			it("Should refuse the AutoTest secret presented as a user's token.", async function () {
+				// AuthController treats the secret as staff for a user who does not exist; staff is not admin
+				await expectRefused("secret as token", { user: "userThatDoesNotExist", token: secret() });
+			});
+
+			it("Should let a properly logged-in admin use all three.", async function () {
+				for (const [what, attempt] of attempts(admin)) {
+					stub.reset();
+					stub.body = what === "list" ? [] : { deleted: true };
+					stub.stream = what === "build" ? ["Step 1/1 : FROM scratch\n"] : null;
+					const response = await attempt();
+					expect(response.status, what).to.equal(200);
+					expect(stub.requests, what).to.have.lengthOf(1);
+				}
+			});
+		});
+
+		/**
+		 * What the portal sends on to AutoTest. AutoTest's image endpoints require the shared
+		 * secret, so the portal supplies it; and nothing of the admin's own (their session token,
+		 * their cookies) has any business on the internal network or in AutoTest's logs.
+		 */
+		describe("what the image routes forward", function () {
+			const callerHeaders = { ...admin, Cookie: "token=" + admin.token + "__" + admin.user };
+
+			function expectForwardedAsPortal(what: string): void {
+				const forwarded = stub.onlyRequest();
+				expect(forwarded.headers.token, what + ": carries the AutoTest secret").to.equal(secret());
+				expect(forwarded.headers.user, what + ": not the admin's user header").to.be.undefined;
+				expect(forwarded.headers.cookie, what + ": not the admin's cookie").to.be.undefined;
+				expect(JSON.stringify(forwarded.headers), what + ": not the admin's token").to.not.contain(admin.token);
+			}
+
+			it("Should list images as the portal, not as the admin.", async function () {
+				stub.body = [];
+				const response = await request(app).get("/portal/at/docker/images").set(callerHeaders);
+				expect(response.status).to.equal(200);
+				expectForwardedAsPortal("list");
+			});
+
+			it("Should start a build as the portal, not as the admin.", async function () {
+				stub.stream = ["Step 1/1 : FROM scratch\n"];
+				const build = { tag: "grader", remote: "https://example.com/grader.git", file: "Dockerfile" };
+				const response = await postBuild(callerHeaders, build);
+				expect(response.status).to.equal(200);
+				expectForwardedAsPortal("build");
+				expect(JSON.parse(stub.onlyRequest().body), "the build request itself is unchanged").to.deep.equal(build);
+			});
+
+			it("Should delete an image as the portal, not as the admin.", async function () {
+				stub.body = { deleted: true };
+				const response = await request(app).delete("/portal/at/docker/image/d0-latest").set(callerHeaders);
+				expect(response.status).to.equal(200);
+				expectForwardedAsPortal("delete");
+			});
 		});
 
 		it("Should pass the image list through for an admin.", async function () {
 			stub.body = [{ Id: "sha256:abc", RepoTags: ["d0:latest"] }];
 
-			const response = await request(app).get("/portal/at/docker/images").set({ user: TestHarness.ADMIN1.github });
+			const response = await request(app).get("/portal/at/docker/images").set(admin);
 			Log.test("admin list -> " + response.status + "; body: " + JSON.stringify(response.body));
 
 			expect(response.status).to.equal(200);
@@ -208,15 +339,76 @@ describe("AutoTest Routes", function () {
 		it("Should report a failure from the AutoTest service rather than a bad image list.", async function () {
 			stub.status = 500;
 
-			const response = await request(app).get("/portal/at/docker/images").set({ user: TestHarness.ADMIN1.github });
+			const response = await request(app).get("/portal/at/docker/images").set(admin);
 			Log.test("failing service -> " + response.status);
 
 			expect(response.status).to.equal(500);
 			expect(stub.requests, "it did try").to.have.lengthOf(1);
 		});
 
+		/**
+		 * The build endpoint streams: the route hijacks the reply and pipes AutoTest's build log to
+		 * the browser as it arrives. supertest buffers the body as JSON by default, so the raw text
+		 * is collected here instead.
+		 */
+		function postBuild(headers: { [name: string]: string }, body: any): request.Test {
+			return request(app)
+				.post("/portal/at/docker/image")
+				.set(headers)
+				.send(body)
+				.buffer(true)
+				.parse((res: any, callback: any) => {
+					let text = "";
+					res.on("data", (chunk: any) => {
+						text += chunk.toString();
+					});
+					res.on("end", () => callback(null, text));
+				});
+		}
+
+		it("Should refuse to build a Docker image for a student.", async function () {
+			const response = await postBuild(student, { tag: "grader", remote: "https://example.com/grader.git" });
+			Log.test("student build -> " + response.status);
+
+			expect(response.status).to.equal(401);
+			expect(stub.requests, "a student must not be able to start a build").to.have.lengthOf(0);
+		});
+
+		it("Should stream the build output from AutoTest back to the admin.", async function () {
+			// the whole point of the endpoint: the admin watches the build log live, so every chunk
+			// AutoTest writes has to come through, in order, and the connection has to close when
+			// AutoTest's does
+			stub.stream = ["Step 1/3 : FROM node:20\n", "Step 2/3 : COPY . .\n", "Successfully tagged grader:latest\n"];
+			const build = { tag: "grader", remote: "https://example.com/grader.git", file: "Dockerfile" };
+
+			const response = await postBuild(admin, build);
+			Log.test("admin build -> " + response.status + "; body: " + JSON.stringify(response.body));
+
+			expect(response.status).to.equal(200);
+			expect(response.body).to.equal(stub.stream.join(""));
+
+			const forwarded = stub.onlyRequest();
+			expect(forwarded.method).to.equal("POST");
+			expect(forwarded.url).to.equal("/docker/image");
+			expect(JSON.parse(forwarded.body), "the build request reaches AutoTest as sent").to.deep.equal(build);
+		});
+
+		it("Should still close the connection when AutoTest reports a failed build.", async function () {
+			// the headers are already on the wire when AutoTest's status is known, so the failure
+			// shows in the streamed log rather than the status; what must not happen is the admin's
+			// browser waiting forever on a socket nobody will finish
+			stub.status = 500;
+			stub.stream = ["ERROR: Dockerfile not found\n"];
+
+			const response = await postBuild(admin, { tag: "grader", remote: "https://example.com/grader.git" });
+			Log.test("failed build -> " + response.status + "; body: " + JSON.stringify(response.body));
+
+			expect(response.body, "the admin sees why").to.contain("Dockerfile not found");
+			expect(stub.requests).to.have.lengthOf(1);
+		}).timeout(TIMEOUT);
+
 		it("Should refuse to delete a Docker image for a student.", async function () {
-			const response = await request(app).delete("/portal/at/docker/image/d0-latest").set({ user: TestHarness.USER1.github });
+			const response = await request(app).delete("/portal/at/docker/image/d0-latest").set(student);
 			Log.test("student delete -> " + response.status);
 
 			expect(response.status).to.equal(401);
@@ -226,7 +418,7 @@ describe("AutoTest Routes", function () {
 		it("Should forward an image deletion for an admin.", async function () {
 			stub.body = { deleted: true };
 
-			const response = await request(app).delete("/portal/at/docker/image/d0-latest").set({ user: TestHarness.ADMIN1.github });
+			const response = await request(app).delete("/portal/at/docker/image/d0-latest").set(admin);
 			Log.test("admin delete -> " + response.status + "; body: " + JSON.stringify(response.body));
 
 			expect(response.status).to.equal(200);
@@ -239,32 +431,114 @@ describe("AutoTest Routes", function () {
 			stub.status = 404;
 			stub.body = { message: "no such image" };
 
-			const response = await request(app).delete("/portal/at/docker/image/nosuchtag").set({ user: TestHarness.ADMIN1.github });
+			const response = await request(app).delete("/portal/at/docker/image/nosuchtag").set(admin);
 			Log.test("failed delete -> " + response.status + "; body: " + JSON.stringify(response.body));
 
 			expect(response.status).to.equal(404);
 			expect(stub.requests).to.have.lengthOf(1);
 		});
 
-		it("Should hand a GitHub webhook to AutoTest.", async function () {
-			// the portal is the address GitHub posts to; forwarding is all this route does
-			stub.body = { queued: true };
-			const payload = { action: "opened", repository: { name: "d0_team1" } };
+		/**
+		 * Signs a payload the way GitHub does. WebhookSignature.sign is itself pinned against a
+		 * hand-computed HMAC in WebhookSignatureSpec.
+		 */
+		function sign(rawBody: string, algorithm: "sha256" | "sha1" = "sha256"): string {
+			return WebhookSignature.sign(rawBody, Config.getInstance().getProp(ConfigKey.autotestSecret), algorithm);
+		}
 
-			const response = await request(app).post("/portal/githubWebhook").send(payload);
-			Log.test("webhook -> " + response.status + "; body: " + JSON.stringify(response.body));
+		function deliver(rawBody: string, headers: { [name: string]: string } = {}) {
+			return request(app)
+				.post("/portal/githubWebhook")
+				.set("Content-Type", "application/json")
+				.set("X-GitHub-Event", "push")
+				.set(headers)
+				.send(rawBody);
+		}
+
+		it("Should hand a signed GitHub webhook to AutoTest, byte for byte.", async function () {
+			// The portal is the address GitHub posts to. GitHub signs the bytes it sent, so they must
+			// reach AutoTest untouched: this body is deliberately NOT what JSON.stringify would
+			// produce (spacing, key order, an escaped character), which is the case that re-serialising
+			// the parsed body silently broke.
+			stub.body = { queued: true };
+			const rawBody = '{ "repository": {"name": "d0_team1"},  "action":"opened", "note": "caf\\u00e9" }';
+			expect(rawBody, "setup: the body must differ from its re-serialised form").to.not.equal(JSON.stringify(JSON.parse(rawBody)));
+
+			const signature = sign(rawBody);
+			const response = await deliver(rawBody, { "X-Hub-Signature-256": signature });
+			Log.test("signed webhook -> " + response.status + "; body: " + JSON.stringify(response.body));
 
 			expect(response.status).to.equal(200);
 			const forwarded = stub.onlyRequest();
 			expect(forwarded.method).to.equal("POST");
-			expect(JSON.parse(forwarded.body), "the payload must arrive unchanged").to.deep.equal(payload);
+			expect(forwarded.url).to.equal("/githubWebhook");
+			expect(forwarded.body, "the payload must arrive unchanged").to.equal(rawBody);
+			expect(forwarded.headers["x-hub-signature-256"], "AutoTest verifies too, so it needs the signature").to.equal(signature);
+			expect(forwarded.headers["x-github-event"]).to.equal("push");
 		});
 
-		it("Should report a webhook AutoTest would not accept.", async function () {
+		it("Should accept the legacy sha1 signature header.", async function () {
+			// older GitHub Enterprise releases only send X-Hub-Signature
+			const rawBody = JSON.stringify({ action: "opened" });
+			const response = await deliver(rawBody, { "X-Hub-Signature": sign(rawBody, "sha1") });
+
+			expect(response.status).to.equal(200);
+			expect(stub.requests).to.have.lengthOf(1);
+		});
+
+		it("Should refuse an unsigned webhook and forward nothing.", async function () {
+			// anyone on the internet can post to this address; only GitHub can sign
+			const response = await deliver(JSON.stringify({ action: "opened", repository: { name: "d0_team1" } }));
+			Log.test("unsigned webhook -> " + response.status + "; body: " + JSON.stringify(response.body));
+
+			expect(response.status).to.equal(401);
+			expect(stub.requests, "an unsigned delivery must never reach AutoTest").to.have.lengthOf(0);
+		});
+
+		it("Should refuse a webhook whose signature does not match its body.", async function () {
+			const rawBody = JSON.stringify({ action: "opened", repository: { name: "d0_team1" } });
+
+			// a real signature, for different bytes
+			let response = await deliver(rawBody, { "X-Hub-Signature-256": sign(rawBody + " ") });
+			expect(response.status).to.equal(401);
+
+			// well-formed but wrong, malformed, and empty
+			for (const bad of ["sha256=" + "0".repeat(64), "sha256=nothex", "md5=abc", "sha256="]) {
+				response = await deliver(rawBody, { "X-Hub-Signature-256": bad });
+				expect(response.status, "signature: " + bad).to.equal(401);
+			}
+
+			// the AutoTest secret itself is not a signature, as a header or as a token
+			response = await deliver(rawBody, { token: Config.getInstance().getProp(ConfigKey.autotestSecret) });
+			expect(response.status).to.equal(401);
+
+			expect(stub.requests, "nothing may be forwarded").to.have.lengthOf(0);
+		});
+
+		it("Should not pass the caller's own headers on to AutoTest.", async function () {
+			// only what AutoTest needs to interpret and verify the delivery is forwarded; a cookie or a
+			// token header on the inbound request has no business on the internal network
+			const rawBody = JSON.stringify({ action: "opened" });
+			const response = await deliver(rawBody, {
+				"X-Hub-Signature-256": sign(rawBody),
+				Cookie: "token=abc__someone",
+				token: "someones-token",
+				user: "someone",
+			});
+
+			expect(response.status).to.equal(200);
+			const forwarded = stub.onlyRequest();
+			expect(forwarded.headers.cookie).to.be.undefined;
+			expect(forwarded.headers.token).to.be.undefined;
+			expect(forwarded.headers.user).to.be.undefined;
+		});
+
+		it("Should report a signed webhook AutoTest would not accept.", async function () {
 			stub.status = 400;
 			stub.body = { message: "nope" };
+			const rawBody = JSON.stringify({ action: "opened" });
 
-			const response = await request(app).post("/portal/githubWebhook").send({ action: "opened" });
+			const response = await deliver(rawBody, { "X-Hub-Signature-256": sign(rawBody) });
 			Log.test("rejected webhook -> " + response.status);
 
 			expect(response.status).to.equal(400);
@@ -287,6 +561,18 @@ describe("AutoTest Routes", function () {
 		expect(body).to.not.be.null;
 		expect(body?.success).to.be.undefined;
 		expect(body?.failure).to.not.be.undefined;
+	});
+
+	it("Should refuse every caller when no AutoTest secret is configured.", async function () {
+		const config = Config.getInstance();
+		const secret = config.getProp(ConfigKey.autotestSecret);
+		try {
+			config.setProp(ConfigKey.autotestSecret, ""); // AUTOTEST_SECRET= in .env
+			const response = await request(app).get("/portal/at").set("token", "");
+			expect(response.status).to.equal(400);
+		} finally {
+			config.setProp(ConfigKey.autotestSecret, secret);
+		}
 	});
 
 	it("Should respond to a valid backend detail request", async function () {
@@ -396,6 +682,42 @@ describe("AutoTest Routes", function () {
 		expect(response.status).to.equal(400);
 		expect(response.body?.success).to.be.undefined;
 		expect(response.body?.failure).to.not.be.undefined;
+	});
+
+	it("Should return the course's feedbackDelay answer when it implements one", async function () {
+		// the path a course plugin (cs310) takes: the controller's answer is passed through as-is,
+		// so AutoTest can show the student the course's own message
+		const url = "/portal/at/feedbackDelay";
+		const body = { delivId: TestHarness.DELIVID0, personId: TestHarness.USER1.id, timestamp: Date.now() };
+		const answer = { accepted: false, message: "Next request allowed in 12 minutes.", fullMessage: "Rate limited." };
+
+		const realFactory = Factory.getCourseController;
+		Factory.getCourseController = async () => ({ requestFeedbackDelay: async () => answer }) as any;
+		let response: any = null;
+		try {
+			response = await request(app).post(url).send(body).set("token", Config.getInstance().getProp(ConfigKey.autotestSecret));
+		} finally {
+			Factory.getCourseController = realFactory;
+		}
+		Log.test("feedbackDelay implemented: " + response.status + " -> " + JSON.stringify(response.body));
+
+		expect(response.status).to.equal(200);
+		expect(response.body.success.feedbackDelay).to.deep.equal(answer);
+	});
+
+	it("Should answer 400, not 500, to a body that is not JSON", async function () {
+		// the backend installs its own JSON parser (so an empty body is {}); a malformed body still
+		// has to be the client's error rather than a crash in the parser
+		const url = "/portal/at/feedbackDelay";
+
+		const response = await request(app)
+			.post(url)
+			.set("Content-Type", "application/json")
+			.set("token", Config.getInstance().getProp(ConfigKey.autotestSecret))
+			.send("{not json");
+		Log.test("malformed JSON: " + response.status + " -> " + JSON.stringify(response.body));
+
+		expect(response.status).to.equal(400);
 	});
 
 	it("Should report feedbackDelay as not implemented for the default course controller", async function () {
@@ -752,11 +1074,15 @@ describe("AutoTest Routes", function () {
 
 		const url = "/portal/githubWebhook";
 		try {
+			// signed, or the portal refuses it before it ever tries to reach AutoTest
+			const rawBody = JSON.stringify(body);
 			response = await request(app)
 				.post(url)
-				.send(body)
+				.set("Content-Type", "application/json")
 				.set("Accept", "application/json")
-				.set("token", Config.getInstance().getProp(ConfigKey.autotestSecret));
+				.set("X-GitHub-Event", "push")
+				.set("X-Hub-Signature-256", WebhookSignature.sign(rawBody, Config.getInstance().getProp(ConfigKey.autotestSecret)))
+				.send(rawBody);
 		} catch (err) {
 			Log.test("ERROR: " + err);
 		}
@@ -771,7 +1097,11 @@ describe("AutoTest Routes", function () {
 	});
 
 	describe("Grading Image Docker Tasks (Portal side)", function () {
-		// NOTE: these only test the Portal side of the grading image endpoints.
+		// NOTE: who may call these routes is covered above ("who may use the image routes"), where
+		// a stub stands in for AutoTest. What is left here is the case with nothing listening at
+		// all, which that stub cannot produce.
+		//
+		// These only test the Portal side of the grading image endpoints.
 		// This is because AutoTest is not actually running here. Validating that
 		// the endpoints are working correctly should be tested more completely
 		// on the AutoTest side. This is specifically why success conditions are
@@ -780,48 +1110,12 @@ describe("AutoTest Routes", function () {
 		describe("GET /portal/at/docker/images", function () {
 			const url = "/portal/at/docker/images";
 
-			it("Should respond 401 if user is not an admin.", async function () {
-				let res: any;
-
-				try {
-					res = await request(app).get(url).set("user", TestHarness.REALUSER1.github);
-				} catch (err) {
-					res = err;
-				} finally {
-					expect(res).to.haveOwnProperty("status");
-					expect(res.status).to.equal(401);
-				}
-			});
-			it("Should respond 400 if the user is not in the request header.", async function () {
-				let res: any;
-
-				try {
-					res = await request(app).get(url);
-				} catch (err) {
-					res = err;
-				} finally {
-					expect(res).to.haveOwnProperty("status");
-					expect(res.status).to.equal(400);
-				}
-			});
-			it("Should respond 400 if the user is not a GitHub person.", async function () {
-				let res: any;
-
-				try {
-					res = await request(app).get(url).set("user", "fakeUser123");
-				} catch (err) {
-					res = err;
-				} finally {
-					expect(res).to.haveOwnProperty("status");
-					expect(res.status).to.equal(400);
-				}
-			});
 			it("Should respond 500 if forwarding the request to AutoTest fails.", async function () {
 				this.timeout(15000);
 				let res: any;
 
 				try {
-					res = await request(app).get(url).set("user", TestHarness.ADMIN1.github);
+					res = await request(app).get(url).set({ user: TestHarness.ADMIN1.id, token: TestHarness.REALTOKEN });
 				} catch (err) {
 					res = err;
 				} finally {
@@ -837,52 +1131,12 @@ describe("AutoTest Routes", function () {
 			const url = "/portal/at/docker/image";
 			const body = {};
 
-			it("Should respond 401 if user is not an admin.", async function () {
-				let res: any;
-
-				try {
-					// Possibly NOT working as REALUSER1 is actually a fake user but test is still passing
-					res = await request(app).post(url).set("user", TestHarness.REALUSER1.github).send(body);
-				} catch (err) {
-					res = err;
-				} finally {
-					expect(res).to.haveOwnProperty("status");
-					expect(res.status).to.equal(401);
-				}
-			});
-
-			it("Should respond 400 if the user is not in the request header.", async function () {
-				let res: any;
-
-				try {
-					res = await request(app).post(url).send(body);
-				} catch (err) {
-					res = err;
-				} finally {
-					expect(res).to.haveOwnProperty("status");
-					expect(res.status).to.equal(400);
-				}
-			});
-
-			it("Should respond 400 if the user is not a GitHub person.", async function () {
-				let res: any;
-
-				try {
-					res = await request(app).post(url).set("user", "fakeUser123").send(body);
-				} catch (err) {
-					res = err;
-				} finally {
-					expect(res).to.haveOwnProperty("status");
-					expect(res.status).to.equal(400);
-				}
-			});
-
 			it("Should respond 500 if forwarding the request to AutoTest fails.", async function () {
 				this.timeout(15000);
 				let res: any;
 
 				try {
-					res = await request(app).post(url).set("user", TestHarness.ADMIN1.github).send(body);
+					res = await request(app).post(url).set({ user: TestHarness.ADMIN1.id, token: TestHarness.REALTOKEN }).send(body);
 				} catch (err) {
 					res = err;
 				} finally {
@@ -910,7 +1164,7 @@ describe("AutoTest Routes", function () {
 				try {
 					const validBody = {
 						remote: "https://github.com/minidocks/base.git",
-						tag: "tagname",
+						tag: "grader",
 						file: "Dockerfile",
 					};
 
@@ -928,7 +1182,7 @@ describe("AutoTest Routes", function () {
 
 					res = await request(app)
 						.post(url)
-						.set("user", TestHarness.ADMIN1.github)
+						.set({ user: TestHarness.ADMIN1.id, token: TestHarness.REALTOKEN })
 						.set("connection", "keep-alive")
 						.parse(myParser)
 						.send(validBody);
@@ -938,7 +1192,7 @@ describe("AutoTest Routes", function () {
 					Log.test("Response code: " + res.status);
 					const finalBody = res.body;
 					expect(res.status).to.equal(200);
-					expect(finalBody.indexOf("Successfully tagged tagname:latest")).to.be.greaterThan(0);
+					expect(finalBody.indexOf("Successfully tagged grader:latest")).to.be.greaterThan(0);
 				}
 			});
 		});

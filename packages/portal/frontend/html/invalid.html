@@ -4,15 +4,22 @@
     <meta charset="UTF-8">
     <title>Classy - Invalid User</title>
 
+    <!-- The SVG is what modern browsers use; the .ico carries 16/32/48 for the rest, and is
+         also what a browser fetches by convention when no link tag is present at all. Absolute
+         hrefs: pages served from html/{NAME}/ would otherwise look for these beside themselves. -->
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="alternate icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+
     <!-- Onsen !-->
-    <link rel="stylesheet" href="https://unpkg.com/onsenui/css/onsenui.css">
-    <link rel="stylesheet" href="https://unpkg.com/onsenui/css/onsen-css-components.min.css">
-    <script src="https://unpkg.com/onsenui/js/onsenui.min.js"></script>
+    <link rel="stylesheet" href="https://unpkg.com/onsenui@2.12.2/css/onsenui.css" integrity="sha384-PF4EYIgbISjKmNOPqyOV/xTQrPbhXmCYrjEiHJ32ZhmCviLPbdDjOCIrqdS3ETcS" crossorigin="anonymous">
+    <link rel="stylesheet" href="https://unpkg.com/onsenui@2.12.2/css/onsen-css-components.min.css" integrity="sha384-pC8ntxB+IDSbYn0Ewg/fmkLhxTiDrzuC74KaNH5dKLv/InpFZs1N1Aeewy0MpMHf" crossorigin="anonymous">
+    <script src="https://unpkg.com/onsenui@2.12.2/js/onsenui.min.js" integrity="sha384-RnZxel2AReNHKaxrJ3uMjyMg16SqSD7KvX0s77Qe8R4Wzx91GcZdl3vuELwSwS6k" crossorigin="anonymous"></script>
 
     <!-- flatpickr (date picker) script and style -->
     <!--
-    <script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
+    <script src="https://cdn.jsdelivr.net/npm/flatpickr@4.6.13/dist/flatpickr.min.js" integrity="sha384-5JqMv4L/Xa0hfvtF06qboNdhvuYXUku9ZrhZh3bSk8VXF0A/RuSLHpLsSV9Zqhl6" crossorigin="anonymous"></script>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr@4.6.13/dist/flatpickr.min.css" integrity="sha384-RkASv+6KfBMW9eknReJIJ6b3UnjKOKC5bOUaNgIY778NFbQ8MtWq9Lr/khUgqtTt" crossorigin="anonymous">
     -->
 
     <!-- Local caching for offline testing -->

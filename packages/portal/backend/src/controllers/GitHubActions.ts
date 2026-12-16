@@ -2,16 +2,21 @@
 import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
 import Util from "@common/Util";
-import * as crypto from "crypto";
-import fetch, { RequestInit } from "node-fetch";
+import { WebhookSignature } from "@common/WebhookSignature";
+import { execFile } from "child_process";
+import * as fs from "fs-extra";
+import fetch, { RequestInit, Response } from "node-fetch";
 import parseLinkHeader from "parse-link-header";
+import * as path from "path";
+import { promisify } from "util";
 import { Factory } from "../Factory";
 import { DatabaseController } from "./DatabaseController";
-import { BranchRule, GitPersonTuple, GitRepoTuple, GitTeamTuple, Issue } from "./GitHubController";
+import { BranchRule, GitIssueTuple, GitPersonTuple, GitRepoTuple, GitTeamTuple, Issue } from "./GitHubController";
 import { addAuthTokenToUrl, RepoImporter } from "./RepoImporter";
 import { TeamController } from "./TeamController";
 
 const tmp = require("tmp-promise");
+const execFileAsync = promisify(execFile);
 tmp.setGracefulCleanup(); // cleanup files when done
 
 /**
@@ -39,6 +44,11 @@ export class GitHubError extends Error {
 	 * @param status HTTP status; 0 for a transport failure
 	 * @param body the response body, for the cases GitHub distinguishes only in text
 	 */
+	public static looksLikeHtml(body: string): boolean {
+		const head = (body ?? "").trimStart().substring(0, 15).toLowerCase();
+		return head.startsWith("<!doctype") || head.startsWith("<html");
+	}
+
 	public static isFatal(status: number, body: string = ""): boolean {
 		const text = (body ?? "").toLowerCase();
 
@@ -52,6 +62,13 @@ export class GitHubError extends Error {
 
 		if (status === 0) {
 			return true; // the host is unreachable (DNS, connection refused, a VPN-only host)
+		}
+
+		if (status >= 200 && status < 300 && GitHubError.looksLikeHtml(text)) {
+			// a successful answer that is a web page is not the API answering at all: a login portal
+			// or VPN gate returns 200 text/html for every URL, so every call will get the same page.
+			// Only for 2xx: GitHub's own 5xx error pages are HTML too, and those are a bad minute.
+			return true;
 		}
 
 		// everything else -- 404 on one repo, 422, a bad importURL, a missing team -- is about this
@@ -111,7 +128,7 @@ export interface IGitHubActions {
 	 * @param repoName
 	 * @returns {Promise<boolean>}
 	 */
-	repoExists(repoName: string): Promise<boolean>;
+	repoExists(repoName: string, confirmAbsence?: boolean): Promise<boolean>;
 
 	/**
 	 * Deletes a team.
@@ -290,7 +307,16 @@ export interface IGitHubActions {
 
 	addBranchProtectionRule(repoId: string, rule: BranchRule): Promise<boolean>;
 
-	makeIssue(repoId: string, issue: Issue): Promise<boolean>;
+	/**
+	 * Creates an issue. Returns the new issue's URL, or null if GitHub refused it (the status and
+	 * response body are logged).
+	 */
+	makeIssue(repoId: string, issue: Issue): Promise<string | null>;
+
+	/**
+	 * Lists the issues in a repo, open and closed, oldest first. Pull requests are excluded.
+	 */
+	listIssues(repoId: string): Promise<GitIssueTuple[]>;
 
 	/**
 	 * Lists the branches in a repo.
@@ -335,7 +361,90 @@ export interface IGitHubActions {
 }
 
 export class GitHubActions implements IGitHubActions {
+	/**
+	 * fetch() with a bounded retry for the failures that are safe to repeat.
+	 *
+	 * Retries a 429, or a 403 whose body names the rate limit / abuse detection: GitHub rejected the
+	 * request before acting on it, so repeating it is safe for any method. Waits Retry-After when
+	 * given (capped at 60s), else x-ratelimit-reset when it is near, else 2s then 4s. Also retries a
+	 * 5xx, but only for GET/HEAD: a POST that got a 502 may or may not have happened, and a second
+	 * createRepo would double-create. Everything else -- 404, 422, 401 -- is returned untouched, so
+	 * repoExists(confirmAbsence) and GitHubError.isFatal keep their meaning. If the retries run out
+	 * the last response is returned and the caller's existing handling (including .fatal) applies.
+	 *
+	 * NOTE: inspecting a 403 body consumes it, so the response is clone()d for that read.
+	 */
+	private async fetchWithRetry(uri: string, options: RequestInit = {}, attempt: number = 1): Promise<Response> {
+		const MAX_ATTEMPTS = 3;
+		const response = await fetch(uri, options);
+		if (attempt >= MAX_ATTEMPTS) {
+			return response;
+		}
+
+		const method = String(options.method ?? "GET").toUpperCase();
+		let waitMs = -1;
+		if (response.status === 429) {
+			waitMs = GitHubActions.retryDelayMs(response, attempt);
+		} else if (response.status === 403) {
+			const text = (await response.clone().text()).toLowerCase();
+			if (text.indexOf("rate limit") >= 0 || text.indexOf("abuse") >= 0) {
+				waitMs = GitHubActions.retryDelayMs(response, attempt);
+			}
+		} else if (response.status >= 500 && (method === "GET" || method === "HEAD")) {
+			waitMs = GitHubActions.retryDelayMs(response, attempt);
+		}
+
+		if (waitMs < 0) {
+			return response;
+		}
+		Log.warn(
+			"GitHubAction::fetchWithRetry( " +
+				method +
+				" " +
+				uri +
+				" ) - HTTP " +
+				response.status +
+				"; retrying in " +
+				waitMs +
+				"ms (attempt " +
+				attempt +
+				" of " +
+				MAX_ATTEMPTS +
+				")"
+		);
+		await Util.delay(waitMs);
+		return await this.fetchWithRetry(uri, options, attempt + 1);
+	}
+
+	/** How long to wait before retrying `response`; Retry-After, then a near x-ratelimit-reset, then backoff. */
+	private static retryDelayMs(response: Response, attempt: number): number {
+		const MAX_WAIT_MS = 60 * 1000;
+		const retryAfter = Number(response.headers.get("retry-after"));
+		if (Number.isFinite(retryAfter) === true && retryAfter > 0) {
+			return Math.min(retryAfter * 1000, MAX_WAIT_MS);
+		}
+		const reset = Number(response.headers.get("x-ratelimit-reset")); // epoch seconds
+		if (Number.isFinite(reset) === true && reset > 0) {
+			const wait = reset * 1000 - Date.now();
+			if (wait > 0 && wait <= MAX_WAIT_MS) {
+				return wait;
+			}
+		}
+		return Math.min(2000 * 2 ** (attempt - 1), MAX_WAIT_MS); // 2s, 4s
+	}
+
+	/**
+	 * How long to wait before re-checking a 404 from GitHub; see repoExists( .., confirmAbsence ).
+	 *
+	 * Short on purpose: this is paid only where a false negative would throw or trigger a repair,
+	 * never in the polling loops, and GitHub Enterprise's inconsistency window is sub-second.
+	 */
+	public static readonly ABSENCE_RECHECK_DELAY = 500;
+
 	private static instance: IGitHubActions = null;
+
+	/** set by the test harness; see setMockProvider() */
+	private static mockProvider: (() => IGitHubActions) | null = null;
 	private readonly apiPath: string | null = null;
 	private readonly gitHubUserName: string | null = null;
 	private readonly gitHubAuthToken: string | null = null;
@@ -364,6 +473,24 @@ export class GitHubActions implements IGitHubActions {
 		this.gitHubAuthToken = Config.getInstance().getProp(ConfigKey.githubBotToken);
 		this.dc = DatabaseController.getInstance();
 		Log.trace("GitHubActions::<init> - url: " + this.apiPath + "/" + this.org);
+	}
+
+	/**
+	 * Supplies the mock returned by getInstance() when it is called from a test.
+	 *
+	 * getInstance() used to reach for the mock itself, with
+	 * `require("../../test/controllers/TestGitHubActions")` inline -- a test file on production
+	 * code's dependency graph, flagged in place with "TODO: having this test dependency in prod
+	 * code is poor". It is also what stopped a stricter package manager (pnpm, Yarn PnP) being
+	 * adopted, since those do not let a package reach outside its declared dependencies.
+	 *
+	 * The direction is now inverted: production names no test file, and the test harness pushes
+	 * its mock in (packages/common/test/TestHarness.ts, at module scope, so it is registered
+	 * before any spec body runs). A test that reaches getInstance() with nothing registered gets
+	 * a thrown error rather than a silent fallback to the live client.
+	 */
+	public static setMockProvider(provider: () => IGitHubActions): void {
+		GitHubActions.mockProvider = provider;
 	}
 
 	public static getInstance(forceReal?: boolean): IGitHubActions {
@@ -402,9 +529,13 @@ export class GitHubActions implements IGitHubActions {
 		}
 
 		if (GitHubActions.instance === null) {
-			// TODO: having this test dependency in prod code is poor
-			const { TestGitHubActions } = require("../../test/controllers/TestGitHubActions");
-			GitHubActions.instance = new TestGitHubActions();
+			if (GitHubActions.mockProvider === null) {
+				throw new Error(
+					"GitHubActions::getInstance() - running under mocha, but no mock has been registered. " +
+						"Importing TestHarness registers one; see GitHubActions.setMockProvider()."
+				);
+			}
+			GitHubActions.instance = GitHubActions.mockProvider();
 		}
 
 		// NOTE: warn, not test-level. A live spec that ends up here is silently running against a
@@ -510,7 +641,7 @@ export class GitHubActions implements IGitHubActions {
 			};
 
 			Log.info("GitHubAction::createRepo( " + repoName + " ) - making request");
-			const response = await fetch(uri, options);
+			const response = await this.fetchWithRetry(uri, options);
 			const body = await response.json();
 			Log.info("GitHubAction::createRepo( " + repoName + " ) - request complete");
 
@@ -573,6 +704,9 @@ export class GitHubActions implements IGitHubActions {
 			return url;
 		} catch (err) {
 			Log.error("GitHubAction::createRepo(..) - ERROR: " + err);
+			if (err instanceof GitHubError) {
+				throw err; // keep .status and .fatal, so a run that cannot succeed can stop instead of grinding on
+			}
 			throw new Error("Repository not created; " + err.message);
 		}
 	}
@@ -617,7 +751,7 @@ export class GitHubActions implements IGitHubActions {
 			// NOTE: options carries the Authorization header (the bot token); do not log it.
 			// Uncomment only for local debugging.
 			// Log.trace("GitHubAction::createRepoFromTemplate( " + repoName + " ) - URL: " + uri + "; options: " + JSON.stringify(options));
-			const response = await fetch(uri, options);
+			const response = await this.fetchWithRetry(uri, options);
 			const body = await response.json();
 			Log.info("GitHubAction::createRepoFromTemplate( " + repoName + " ) - request complete");
 			Log.trace("GitHubAction::createRepoFromTemplate( " + repoName + " ) - request complete; body: " + JSON.stringify(body));
@@ -664,6 +798,9 @@ export class GitHubActions implements IGitHubActions {
 			return url;
 		} catch (err) {
 			Log.error("GitHubAction::createRepoFromTemplate(..) - ERROR: " + err);
+			if (err instanceof GitHubError) {
+				throw err; // keep .status and .fatal, so a run that cannot succeed can stop instead of grinding on
+			}
 			throw new Error("Repository not created; " + err.message);
 		}
 	}
@@ -717,7 +854,7 @@ export class GitHubActions implements IGitHubActions {
 			};
 
 			Log.trace("GitHubAction::updateRepo( " + repoName + " ) - making request");
-			const response = await fetch(uri, options);
+			const response = await this.fetchWithRetry(uri, options);
 			const body = await response.json();
 			Log.trace("GitHubAction::updateRepo( " + repoName + " ) - request complete");
 
@@ -732,6 +869,9 @@ export class GitHubActions implements IGitHubActions {
 			return wasSuccess;
 		} catch (err) {
 			Log.error("GitHubAction::updateRepo(..) - ERROR: " + err);
+			if (err instanceof GitHubError) {
+				throw err; // keep .status and .fatal, so a run that cannot succeed can stop instead of grinding on
+			}
 			throw new Error("Repository not created; " + err.message);
 		}
 	}
@@ -762,7 +902,12 @@ export class GitHubActions implements IGitHubActions {
 					},
 				};
 
-				await fetch(uri, options);
+				const response = await this.fetchWithRetry(uri, options);
+				if (response.ok === false) {
+					// this used to be logged as "successfully deleted" whatever GitHub answered
+					Log.error("GitHubAction::deleteRepo( " + repoName + " ) - DELETE answered HTTP " + response.status + "; repo NOT deleted");
+					return false;
+				}
 				Log.info("GitHubAction::deleteRepo( " + repoName + " ) - successfully deleted; took: " + Util.took(start));
 				return true;
 			} else {
@@ -788,6 +933,48 @@ export class GitHubActions implements IGitHubActions {
 	 * Rethrows a response that means nothing else will work either.
 	 *
 	 */
+	/**
+	 * What a non-JSON answer from the GitHub host actually was, for the log.
+	 *
+	 * The status and content-type alone could not say WHICH page came back: from CircleCI every API
+	 * call started getting 200 text/html in late September 2026 while the same URLs answered JSON
+	 * from campus, and the log held only the first ten characters of the body. This names the
+	 * server, any intermediary headers, the page title, and the start of the body. Request headers
+	 * are deliberately not included: they carry the token.
+	 */
+	public static describeNonJson(res: { status: number; headers: { get(name: string): string | null } }, body: string): string {
+		const header = (name: string): string | null => res.headers.get(name);
+		const headers: string[] = [];
+		for (const name of [
+			"content-type",
+			"server",
+			"via",
+			"x-cache",
+			"cf-ray",
+			"x-served-by",
+			"x-github-request-id",
+			"location",
+			"www-authenticate",
+		]) {
+			const value = header(name);
+			if (value !== null && value.length > 0) {
+				headers.push(name + "=" + value);
+			}
+		}
+		const title = /<title>([^<]{0,120})<\/title>/i.exec(body);
+		const start = body.replace(/\s+/g, " ").trim().slice(0, 300);
+		return (
+			"status " +
+			res.status +
+			"; headers: " +
+			(headers.length > 0 ? headers.join(", ") : "(none of interest)") +
+			"; title: " +
+			(title !== null ? JSON.stringify(title[1].trim()) : "(none)") +
+			"; body starts: " +
+			JSON.stringify(start)
+		);
+	}
+
 	private static throwIfFatal(status: number, body: string, context: string): void {
 		if (GitHubError.isFatal(status, body) === true) {
 			Log.error("GitHubAction::" + context + " - FATAL; status: " + status);
@@ -795,7 +982,26 @@ export class GitHubActions implements IGitHubActions {
 		}
 	}
 
-	public async repoExists(repoName: string): Promise<boolean> {
+	/**
+	 * Whether a repository exists in the org.
+	 *
+	 * @param repoName
+	 * @param confirmAbsence re-check once before reporting false. GitHub Enterprise occasionally
+	 * answers 404 for a repository that demonstrably exists -- CI has seen a repo serve three
+	 * webhook operations and then 404 two seconds later (builds 4281, 4314) -- and a single 404 is
+	 * otherwise taken as authoritative by every caller. Pass true where a false negative is
+	 * damaging: something throws, or a repair path acts on the absence. Leave it false where 404 is
+	 * the expected answer, which is the majority of calls: createRepo's readiness poll asks up to ten
+	 * times per repository while waiting for it to appear, and deleteRepo asks before deciding there
+	 * is nothing to delete. Retrying those would add a request and a delay to every provisioned repo
+	 * for no benefit.
+	 *
+	 * The rule that matters: opt in where a 404 is an *anomaly*, never where it is a normal answer.
+	 * dbSanityCheck looked like a good candidate -- a false negative there mislabels a healthy repo --
+	 * but it walks every repository in the course and most of them are legitimately absent early in
+	 * term, so confirming each one pushed it past its timeout in CI (build 4315).
+	 */
+	public async repoExists(repoName: string, confirmAbsence: boolean = false): Promise<boolean> {
 		const start = Date.now();
 		const uri = this.apiPath + "/repos/" + this.org + "/" + repoName;
 		const options: RequestInit = {
@@ -807,7 +1013,16 @@ export class GitHubActions implements IGitHubActions {
 			},
 		};
 
-		const res = await fetch(uri, options);
+		let res = await this.fetchWithRetry(uri, options);
+		if (res.status === 404 && confirmAbsence === true) {
+			// a real absence 404s again; a blip usually does not
+			Log.info("GitHubAction::repoExists( " + repoName + " ) - 404; confirming before reporting absent");
+			await Util.delay(GitHubActions.ABSENCE_RECHECK_DELAY);
+			res = await this.fetchWithRetry(uri, options);
+			if (res.status !== 404) {
+				Log.warn("GitHubAction::repoExists( " + repoName + " ) - transient 404; the repo does exist");
+			}
+		}
 		if (res.status === 404) {
 			Log.trace("GitHubAction::repoExists( " + repoName + " ) - false; took: " + Util.took(start));
 			return false;
@@ -815,7 +1030,28 @@ export class GitHubActions implements IGitHubActions {
 
 		// Without this, a 401 would look exactly like "the repo is there", and provisioning
 		// would go on to fail one repo at a time for a reason that has nothing to do with the repos
-		GitHubActions.throwIfFatal(res.status, await res.clone().text(), "repoExists( " + repoName + " )");
+		const body = await res.clone().text();
+
+		// Only the status was checked here, so a 200 that is not JSON also looked like "the repo is
+		// there". Off the VPN the GitHub host answers 200 text/html (a login page) for every URL,
+		// and provisioning then believed every planned repo already existed. Checked before
+		// throwIfFatal so the error says what was answered rather than just "returned 200".
+		const contentType = res.headers.get("content-type") ?? "";
+		if (contentType.toLowerCase().indexOf("json") < 0) {
+			Log.error("GitHubAction::repoExists( " + repoName + " ) - not an API answer; " + GitHubActions.describeNonJson(res, body));
+			throw new GitHubError(
+				"repoExists( " +
+					repoName +
+					" ) failed; GitHub answered " +
+					res.status +
+					" with " +
+					(contentType || "no content-type") +
+					" instead of JSON",
+				res.status,
+				body
+			);
+		}
+		GitHubActions.throwIfFatal(res.status, body, "repoExists( " + repoName + " )");
 
 		Log.trace("GitHubAction::repoExists( " + repoName + " ) - true; took: " + Util.took(start));
 		return true;
@@ -851,7 +1087,7 @@ export class GitHubActions implements IGitHubActions {
 				},
 			};
 
-			const response = await fetch(uri, options);
+			const response = await this.fetchWithRetry(uri, options);
 			// Log.info("GitHubAction::deleteTeam(..) - response: " + response);
 
 			if (response.status === 204) {
@@ -989,7 +1225,7 @@ export class GitHubActions implements IGitHubActions {
 			},
 		};
 
-		const response = await fetch(uri, opts);
+		const response = await this.fetchWithRetry(uri, opts);
 		Log.trace("GitHubAction::listWebhooks(..) - success; took: " + Util.took(start));
 		return response.json();
 	}
@@ -997,8 +1233,7 @@ export class GitHubActions implements IGitHubActions {
 	public async addWebhook(repoName: string, webhookEndpoint: string): Promise<boolean> {
 		Log.info("GitHubAction::addWebhook( " + repoName + ", " + webhookEndpoint + " ) - start");
 
-		let secret = Config.getInstance().getProp(ConfigKey.autotestSecret);
-		secret = crypto.createHash("sha256").update(secret, "utf8").digest("hex"); // webhook w/ sha256
+		const secret = WebhookSignature.keyFor(Config.getInstance().getProp(ConfigKey.autotestSecret));
 		// NOTE: do not log the secret; the hash is not a redaction, it is the value sent to
 		// GitHub and used to sign webhook payloads. Uncomment only for local debugging.
 		// Log.info("GitHubAction::addWebhook( .. ) - secret: " + secret);
@@ -1026,7 +1261,7 @@ export class GitHubActions implements IGitHubActions {
 			}),
 		};
 
-		const response = await fetch(uri, opts);
+		const response = await this.fetchWithRetry(uri, opts);
 		if (response.ok === false) {
 			// fetch does not reject on 4xx/5xx, so the status must be checked explicitly
 			const respBody = await response.text();
@@ -1046,8 +1281,7 @@ export class GitHubActions implements IGitHubActions {
 		if (existingWebhooks.length === 1) {
 			const hookId = (existingWebhooks[0] as any).id;
 
-			let secret = Config.getInstance().getProp(ConfigKey.autotestSecret);
-			secret = crypto.createHash("sha256").update(secret, "utf8").digest("hex"); // webhook w/ sha256
+			const secret = WebhookSignature.keyFor(Config.getInstance().getProp(ConfigKey.autotestSecret));
 			// NOTE: do not log the secret; the hash is not a redaction, it is the value sent to
 			// GitHub and used to sign webhook payloads. Uncomment only for local debugging.
 			// Log.info("GitHubAction::updateWebhook( .. ) - secret: " + secret);
@@ -1075,7 +1309,7 @@ export class GitHubActions implements IGitHubActions {
 				}),
 			};
 
-			await fetch(uri, opts);
+			await this.fetchWithRetry(uri, opts);
 			Log.info("GitHubAction::updateWebhook(..) - success; took: " + Util.took(start));
 			return true;
 		} else {
@@ -1129,7 +1363,7 @@ export class GitHubActions implements IGitHubActions {
 						permission: permission,
 					}),
 				};
-				const response = await fetch(uri, options);
+				const response = await this.fetchWithRetry(uri, options);
 				const body = await response.json();
 				Log.info("GitHubAction::teamCreate(..) - success; new: " + body.id + "; took: " + Util.took(start));
 
@@ -1323,7 +1557,9 @@ export class GitHubActions implements IGitHubActions {
 				throw new Error("GitHubAction::addTeamToRepo(..) - team does not exist: " + teamName);
 			}
 
-			const repoExists = await this.repoExists(repoName);
+			// confirmAbsence: this throws on a false negative, and a transient 404 here is what
+			// broke CI builds 4281 and 4314 against a repo that demonstrably existed
+			const repoExists = await this.repoExists(repoName, true);
 			if (repoExists === false) {
 				throw new Error("GitHubAction::addTeamToRepo(..) - repo does not exist: " + repoName);
 			}
@@ -1350,7 +1586,7 @@ export class GitHubActions implements IGitHubActions {
 				}),
 			};
 
-			const response = await fetch(uri, options);
+			const response = await this.fetchWithRetry(uri, options);
 			if (!response.ok) {
 				GitHubActions.throwIfFatal(response.status, await response.text(), "addTeamToRepo( " + teamName + ", " + repoName + " )");
 				throw new Error(response.statusText);
@@ -1401,7 +1637,7 @@ export class GitHubActions implements IGitHubActions {
 				},
 			};
 
-			const response = await fetch(uri, options);
+			const response = await this.fetchWithRetry(uri, options);
 			if (!response.ok) {
 				GitHubActions.throwIfFatal(response.status, await response.text(), "removeTeamFromRepo( " + teamName + ", " + repoName + " )");
 				throw new Error(response.statusText);
@@ -1483,11 +1719,15 @@ export class GitHubActions implements IGitHubActions {
 				ids.push(teamMember.login);
 			}
 
-			Log.trace("GitHubAction::getTeamMembers( " + teamName + " ) - done; # results: " + ids.length + "; took: " + Util.took(start));
+			Log.info("GitHubAction::getTeamMembers( " + teamName + " ) - done; # results: " + ids.length + "; took: " + Util.took(start));
 
 			return ids;
 		} catch (err) {
-			Log.warn("GitHubAction::getTeamMembers(..) - ERROR: " + JSON.stringify(err));
+			// err.message, not JSON.stringify(err): an Error stringifies to "{}", which is what this
+			// used to log, so a failed fetch was indistinguishable from an empty team
+			Log.warn(
+				"GitHubAction::getTeamMembers( " + teamName + " ) - ERROR: " + (err?.message ?? String(err)) + "; answering with an empty list"
+			);
 			// just return empty [] rather than failing
 			return [];
 		}
@@ -1518,7 +1758,7 @@ export class GitHubActions implements IGitHubActions {
 			},
 		};
 
-		const response = await fetch(uri, options);
+		const response = await this.fetchWithRetry(uri, options);
 
 		if (response.status === 404) {
 			Log.warn("GitHubAction::getTeam( " + teamName + " ) - team does not exist; status: " + response.status);
@@ -1557,7 +1797,7 @@ export class GitHubActions implements IGitHubActions {
 			},
 		};
 
-		const response = await fetch(uri, options);
+		const response = await this.fetchWithRetry(uri, options);
 
 		if (response.status === 404) {
 			Log.warn("GitHubAction::getTeam( " + teamNumber + " ) - ERROR: Github Team " + response.status);
@@ -1638,7 +1878,7 @@ export class GitHubActions implements IGitHubActions {
 			},
 		};
 
-		const listResp = await fetch(listUri, listOptions);
+		const listResp = await this.fetchWithRetry(listUri, listOptions);
 		Log.trace("GitHubAction::listRepoBranches(..) - list response code: " + listResp.status); // 201 success
 		const listRespBody = await listResp.json();
 
@@ -1656,48 +1896,6 @@ export class GitHubActions implements IGitHubActions {
 		Log.trace("GitHubAction::listRepoBranches(..) - branches: " + JSON.stringify(branches) + "; took: " + Util.took(start));
 		return branches;
 	}
-
-	// public async listBranches(repoId: string): Promise<string[]> {
-	//     const start = Date.now();
-	//
-	//     const repoExists = await this.repoExists(repoId); // ensure the repo exists
-	//     if (repoExists === false) {
-	//         Log.error("GitHubAction::listBranches(..) - failed; repo does not exist");
-	//         return [];
-	//     }
-	//
-	//     // get branches
-	//     // GET /repos/{owner}/{repo}/branches
-	//     const listUri = this.apiPath + "/repos/" + this.org + "/" + repoId + "/branches";
-	//     Log.info("GitHubAction::listBranches(..) - starting; branch uri: " + listUri);
-	//     const listOptions: RequestInit = {
-	//         method: "GET",
-	//         headers: {
-	//             "Authorization": this.gitHubAuthToken,
-	//             "User-Agent": this.gitHubUserName,
-	//             "Accept": "application/vnd.github+json",
-	//             "X-GitHub-Api-Version": "2022-11-28"
-	//         }
-	//     };
-	//
-	//     const listResp = await fetch(listUri, listOptions);
-	//     Log.trace("GitHubAction::listBranches(..) - list response code: " + listResp.status); // 201 success
-	//     const listRespBody = await listResp.json();
-	//
-	//     if (listResp.status !== 200) {
-	//         Log.warn("GitHubAction::deleteBranches(..) - failed to list branches for repo; response: " + JSON.stringify(listRespBody));
-	//         return [];
-	//     }
-	//     Log.trace("GitHubAction::listBranches(..) - branch list: " + JSON.stringify(listRespBody));
-	//
-	//     const branches: string[] = [];
-	//     for (const githubBranch of listRespBody) {
-	//         branches.push(githubBranch.name);
-	//     }
-	//
-	//     Log.info("GitHubAction::listBranches(..) - done; branches found: " + JSON.stringify(branches));
-	//     return branches;
-	// }
 
 	/**
 	 * NOTE: This method will delete all branches EXCEPT those in the branchesToKeep list.
@@ -1836,7 +2034,7 @@ export class GitHubActions implements IGitHubActions {
 			},
 		};
 
-		const deleteResp = await fetch(delUri, delOptions);
+		const deleteResp = await this.fetchWithRetry(delUri, delOptions);
 		Log.trace("GitHubAction::deleteBranch(..) - delete response code: " + deleteResp.status);
 
 		if (deleteResp.status !== 204) {
@@ -1893,7 +2091,7 @@ export class GitHubActions implements IGitHubActions {
 			}),
 		};
 
-		const response = await fetch(uri, options);
+		const response = await this.fetchWithRetry(uri, options);
 		Log.trace("GitHubAction::renameBranch(..) - response code: " + response.status); // 201 success
 
 		if (response.status === 201) {
@@ -1947,83 +2145,44 @@ export class GitHubActions implements IGitHubActions {
 		if (typeof force === "undefined") {
 			force = false;
 		}
-		// TAKEN FROM importFS
-
-		// generate temp path
-		const exec = require("child-process-promise").exec;
-		const tempDir = await tmp.dir({ dir: "/tmp", unsafeCleanup: true });
+		const tempDir = await tmp.dir({ tmpdir: "/tmp", unsafeCleanup: true });
 		const tempPath = tempDir.path;
-		const authedRepo = this.addGithubAuthToken(repoURL);
+		const target = path.resolve(tempPath, fileName);
 
-		// clone repository
-		// NOTE: these were function declarations placed after the try block, relying on hoisting,
-		// with a `const that = this` because both the declaration and its .then() callback rebind
-		// `this`. As arrow functions they close over `this` directly, but they are no longer
-		// hoisted, so they have to be defined before the calls below.
-		const run = async (command: string, label: string): Promise<void> => {
-			const result = await exec(command);
+		// Each step starts git directly with its arguments as they are. There is no shell, so
+		// nothing in the file name or the URL can run as a command of its own.
+		const run = async (label: string, args: string[], cwd?: string): Promise<void> => {
+			const result = await execFileAsync("git", args, { cwd: cwd });
 			Log.info("GitHubActions::writeFileToRepo(..)::" + label + "() - done");
 			this.reportStdOut(result.stdout, "GitHubActions::writeFileToRepo(..)::" + label + "()");
 			this.reportStdErr(result.stderr, "writeFileToRepo(..)::" + label + "()");
 		};
 
-		const cloneRepo = async (repoPath: string): Promise<void> => {
+		try {
+			if (target.startsWith(tempPath + path.sep) === false) {
+				throw new Error("the file must be inside the repository: " + fileName);
+			}
+
 			const cloneStart = Date.now();
 			Log.info("GitHubActions::writeFileToRepo(..)::cloneRepo() - cloning: " + repoURL);
-			await run(`git clone -q ${authedRepo} ${repoPath}`, "cloneRepo");
+			await run("cloneRepo", ["clone", "-q", this.addGithubAuthToken(repoURL), tempPath]);
 			Log.info("GitHubActions::writeFileToRepo(..)::cloneRepo() - took: " + Util.took(cloneStart));
-		};
 
-		const enterRepoPath = async (): Promise<void> => {
-			Log.info("GitHubActions::writeFileToRepo(..)::enterRepoPath() - entering: " + tempPath);
-			await run(`cd ${tempPath}`, "enterRepoPath");
-		};
-
-		const createNewFileForce = async (): Promise<void> => {
-			Log.info("GitHubActions::writeFileToRepo(..)::createNewFileForce() - writing: " + fileName);
-			await run(
-				`cd ${tempPath} && if [ -f ${fileName} ]; then rm ${fileName};  fi; echo "${fileContent}" >> ${fileName};`,
-				"createNewFileForce"
-			);
-		};
-
-		const createNewFile = async (): Promise<void> => {
-			Log.info("GitHubActions::writeFileToRepo(..)::createNewFile() - writing: " + fileName);
-			await run(`cd ${tempPath} && if [ ! -f ${fileName} ]; then echo \"${fileContent}\" >> ${fileName};fi`, "createNewFile");
-		};
-
-		const addFilesToRepo = async (): Promise<void> => {
-			Log.info("GitHubActions::writeFileToRepo(..)::addFilesToRepo() - start");
-			await run(`cd ${tempPath} && git add ${fileName}`, "addFilesToRepo");
-		};
-
-		const commitFilesToRepo = async (): Promise<void> => {
-			Log.info("GitHubActions::writeFileToRepo(..)::commitFilesToRepo() - start");
-			await run(`cd ${tempPath} && git commit -q -m "Update ${fileName}"`, "commitFilesToRepo");
-		};
-
-		const pushToRepo = async (): Promise<void> => {
-			Log.info("GitHubActions::writeFileToRepo(..)::pushToRepo() - start");
-			await run(`cd ${tempPath} && git push -q`, "pushToNewRepo");
-		};
-
-		try {
-			await cloneRepo(tempPath);
-			await enterRepoPath();
-			if (force) {
-				await createNewFileForce();
-			} else {
-				await createNewFile();
+			// an existing file is only replaced when forced
+			if (force === true || (await fs.pathExists(target)) === false) {
+				Log.info("GitHubActions::writeFileToRepo(..) - writing: " + fileName);
+				await fs.outputFile(target, fileContent + "\n");
 			}
-			await addFilesToRepo();
+
+			await run("addFilesToRepo", ["add", "--", fileName], tempPath);
 			try {
-				await commitFilesToRepo();
+				await run("commitFilesToRepo", ["commit", "-q", "-m", "Update " + fileName], tempPath);
 			} catch (_err) {
 				Log.warn("GithubActions::writeFileToRepo(..) - No file differences; " + "Did not write file to repo");
 				// this only fails when the files have not changed,
 				return true; // we technically "wrote" the file still
 			}
-			await pushToRepo();
+			await run("pushToNewRepo", ["push", "-q"], tempPath);
 		} catch (err) {
 			// NOTE: redact; the failed git command carries the bot token in its remote URL
 			Log.error("GithubActions::writeFileToRepo(..) - Error: " + this.redact(String(err)));
@@ -2068,7 +2227,7 @@ export class GitHubActions implements IGitHubActions {
 				};
 
 				// Change each team"s permission
-				const response = await fetch(teamsUri, teamOptions); // .then(function(responseData: any) {
+				const response = await this.fetchWithRetry(teamsUri, teamOptions); // .then(function(responseData: any) {
 				const body = await response.json();
 				Log.info("GitHubAction::setRepoPermission(..) - setting permission for teams on repo");
 				for (const team of body) {
@@ -2089,7 +2248,7 @@ export class GitHubActions implements IGitHubActions {
 							}),
 						};
 
-						await fetch(permissionUri, permissionOptions); // TODO: evaluate statusCode from this call
+						await this.fetchWithRetry(permissionUri, permissionOptions); // TODO: evaluate statusCode from this call
 						Log.info("GitHubAction::setRepoPermission(..) - changed team: " + team.id + " permissions");
 					}
 				}
@@ -2138,7 +2297,7 @@ export class GitHubActions implements IGitHubActions {
 				},
 				body,
 			};
-			const response = await fetch(uri, options);
+			const response = await this.fetchWithRetry(uri, options);
 			if (response.ok === false) {
 				// fetch does not reject on 4xx/5xx, so the status must be checked explicitly
 				const respBody = await response.text();
@@ -2163,19 +2322,28 @@ export class GitHubActions implements IGitHubActions {
 	}
 
 	/**
-	 * Creates a new issue on the specified repo
+	 * Creates a new issue on the specified repo.
+	 *
 	 * @param repoId
 	 * @param issue
+	 * @returns the issue's html_url, or null if it was not created
 	 */
-	public async makeIssue(repoId: string, issue: Issue): Promise<boolean> {
+	public async makeIssue(repoId: string, issue: Issue): Promise<string | null> {
 		Log.info("GitHubAction::makeIssue(..) - start; repo:", repoId, "; issue:", issue.title);
 		const start = Date.now();
 		try {
 			const uri = `${this.apiPath}/repos/${this.org}/${repoId}/issues`;
-			const body = JSON.stringify({
+			const payload: { title: string; body: string; assignees?: string[]; labels?: string[] } = {
 				title: issue.title,
 				body: issue.body,
-			});
+			};
+			if (Array.isArray(issue.assignees) && issue.assignees.length > 0) {
+				payload.assignees = issue.assignees;
+			}
+			if (Array.isArray(issue.labels) && issue.labels.length > 0) {
+				payload.labels = issue.labels;
+			}
+			const body = JSON.stringify(payload);
 			const options: RequestInit = {
 				method: "POST",
 				headers: {
@@ -2185,19 +2353,59 @@ export class GitHubActions implements IGitHubActions {
 				},
 				body,
 			};
-			const response = await fetch(uri, options);
+			const response = await this.fetchWithRetry(uri, options);
 			if (response.ok === false) {
 				// fetch does not reject on 4xx/5xx, so the status must be checked explicitly
 				const respBody = await response.text();
 				Log.warn("GitHubAction::makeIssue(", repoId, ",", issue.title, ") - failed; status:", response.status, "; response:", respBody);
-				return false;
+				return null;
 			}
-			Log.info("GitHubAction::makeIssue(", repoId, ",", issue.title, ") - Success! took: ", Util.took(start));
-			return true;
+			const created: any = await response.json();
+			const url: string = typeof created?.html_url === "string" ? created.html_url : "";
+			Log.info("GitHubAction::makeIssue(", repoId, ",", issue.title, ") - Success! url:", url, "; took: ", Util.took(start));
+			return url;
 		} catch (err) {
 			Log.warn("GitHubAction::makeIssue(", repoId, ",", issue.title, ") - ERROR:", err.message);
 		}
-		return false;
+		return null;
+	}
+
+	/**
+	 * Lists the issues in a repo, open and closed. GitHub returns pull requests from the issues
+	 * endpoint too; those are dropped here.
+	 *
+	 * @param repoId
+	 */
+	public async listIssues(repoId: string): Promise<GitIssueTuple[]> {
+		Log.info("GitHubAction::listIssues( " + repoId + " ) - start");
+		const start = Date.now();
+
+		const uri = this.apiPath + "/repos/" + this.org + "/" + repoId + "/issues?state=all&per_page=" + this.pageSize;
+		const options: RequestInit = {
+			method: "GET",
+			headers: {
+				Authorization: this.gitHubAuthToken,
+				"User-Agent": this.gitHubUserName,
+				Accept: "application/json",
+			},
+		};
+
+		const raw: any[] = await this.handlePagination(uri, options);
+
+		const rows: GitIssueTuple[] = [];
+		for (const entry of raw) {
+			if (typeof entry.pull_request !== "undefined") {
+				continue;
+			}
+			const labels: string[] = [];
+			for (const label of entry.labels ?? []) {
+				labels.push(typeof label === "string" ? label : label.name);
+			}
+			rows.push({ number: entry.number, title: entry.title, state: entry.state, labels: labels, url: entry.html_url });
+		}
+
+		Log.info("GitHubAction::listIssues( " + repoId + " ) - done; # issues: " + rows.length + "; took: " + Util.took(start));
+		return rows;
 	}
 
 	public async simulateWebhookComment(projectName: string, sha: string, message: string): Promise<boolean> {
@@ -2273,7 +2481,7 @@ export class GitHubActions implements IGitHubActions {
 
 			if (Config.getInstance().getProp(ConfigKey.postback) === true) {
 				try {
-					await fetch(urlToSend, options); // NOTE: should we check return?
+					await this.fetchWithRetry(urlToSend, options); // NOTE: should we check return?
 					Log.trace("GitHubService::simulateWebhookComment(..) - success"); // : " + res);
 					return Promise.resolve(true);
 				} catch (err) {
@@ -2328,7 +2536,7 @@ export class GitHubActions implements IGitHubActions {
 
 			if (Config.getInstance().getProp(ConfigKey.postback) === true) {
 				try {
-					const res = await fetch(url, options);
+					const res = await this.fetchWithRetry(url, options);
 					if (res.status === 201) {
 						Log.trace("GitHubService::makeComment(..) - success");
 						return Promise.resolve(true);
@@ -2365,7 +2573,7 @@ export class GitHubActions implements IGitHubActions {
 		};
 
 		try {
-			const response = await fetch(uri, options);
+			const response = await this.fetchWithRetry(uri, options);
 			const results = await response.json();
 			Log.trace("GitHubAction::getTeamsOnRepo( " + repoId + " ) - response received");
 
@@ -2404,7 +2612,7 @@ export class GitHubActions implements IGitHubActions {
 		};
 
 		try {
-			const response = await fetch(uri, options);
+			const response = await this.fetchWithRetry(uri, options);
 			if (response.status !== 200) {
 				Log.warn("GitHubAction::getDefaultBranch( " + repoId + " ) - could not read repo; status: " + response.status);
 				return null;
@@ -2428,7 +2636,15 @@ export class GitHubActions implements IGitHubActions {
 
 		try {
 			Log.trace("GitHubActions::handlePagination(..) - requesting: " + uri);
-			let response = await fetch(uri, options);
+			let response = await this.fetchWithRetry(uri, options);
+			// A non-JSON answer used to surface only as "Unexpected token '<'" with ten characters of
+			// body; say what page it was instead (see describeNonJson), then fail as before.
+			if ((response.headers.get("content-type") ?? "").toLowerCase().indexOf("json") < 0) {
+				const text = await response.clone().text();
+				Log.error(
+					"GitHubActions::handlePagination(..) - not an API answer for " + uri + "; " + GitHubActions.describeNonJson(response, text)
+				);
+			}
 			let body = await response.json();
 			let results: any[] = body; // save the first page of values
 
@@ -2453,7 +2669,7 @@ export class GitHubActions implements IGitHubActions {
 					// (issuing 10+ concurrent dns requests can be problematic)
 					await Util.delay(100);
 
-					response = await fetch(uri, options);
+					response = await this.fetchWithRetry(uri, options);
 					body = await response.json();
 					results = results.concat(body); // append subsequent pages of values to the first page
 
@@ -2464,11 +2680,16 @@ export class GitHubActions implements IGitHubActions {
 				}
 			}
 
-			if (typeof (results as any).message !== "undefined" && (results as any).message === "Bad credentials") {
-				// This is an odd place for this check, but seems like
-				// a good canary for uncovering credential problems
-				Log.error("GitHubActions::handlePagination(..) - Bad Credentials encountered");
-				Log.error("GitHubActions::handlePagination(..) - .env GH_BOT_TOKEN is incorrect"); // probably
+			if (Array.isArray(results) === false) {
+				// GitHub reports a failure (e.g., 404 for a missing repo) as an object rather than a list;
+				// every caller iterates the result, so hand back an empty list instead
+				const message = (results as any)?.message;
+				Log.error("GitHubActions::handlePagination(..) - not a list for " + uri + "; message: " + message);
+				if (message === "Bad credentials") {
+					// a good canary for uncovering credential problems
+					Log.error("GitHubActions::handlePagination(..) - Bad Credentials encountered");
+					Log.error("GitHubActions::handlePagination(..) - .env GH_BOT_TOKEN is incorrect"); // probably
+				}
 				return [];
 			}
 

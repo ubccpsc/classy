@@ -6,6 +6,7 @@ import Util from "@common/Util";
 import fetch, { RequestInit } from "node-fetch";
 
 import { ClassPortal, IClassPortal } from "../autotest/ClassPortal";
+import { GitHubUrls } from "./GitHubUrls";
 
 export interface IGitHubMessage {
 	/**
@@ -93,7 +94,6 @@ export class GitHubUtil {
 		try {
 			Log.info("GitHubUtil::processIssueComment(..) - start");
 
-			const postbackURL = payload?.issue?.comments_url;
 			let markdown: any = null;
 
 			// if bot not mentioned, do nothing (or else it will comment on all comments)
@@ -107,6 +107,13 @@ export class GitHubUtil {
 				Log.info("GitHubUtil::processIssueComment(..) - skipped; bot not mentioned");
 				return;
 			}
+
+			// NOTE: the reply address is built here, not read from payload.issue.comments_url. The
+			// reply carries the bot token, so it goes to the configured GitHub API and nowhere
+			// else; see GitHubUrls. A payload that does not name a repository and an issue number
+			// throws, which the catch below turns into "no reply".
+			const { org, repo } = GitHubUrls.orgAndRepo(payload?.repository);
+			const postbackURL = GitHubUrls.issueCommentsURL(org, repo, payload?.issue?.number);
 
 			if (payload?.issue?.pull_request) {
 				// is pr comment
@@ -151,39 +158,21 @@ export class GitHubUtil {
 			Log.trace("GitHubUtil::processComment(..) - start");
 			const start = Date.now();
 
-			const commitSHA = payload.comment.commit_id;
-			const postbackURL = payload.repository.commits_url.replace("{/sha}", "/" + commitSHA) + "/comments";
+			// NOTE: three identifiers are taken from the payload -- org, repository, commit -- and
+			// each must be a plain GitHub name or id, or this throws. Every URL is then built from
+			// configuration around them (see GitHubUrls). The payload's own URLs
+			// (repository.commits_url, repository.clone_url, comment.html_url) are not read: the
+			// first two are where the bot token gets sent.
+			const { org: orgId, repo: repoId } = GitHubUrls.orgAndRepo(payload.repository);
+			const commitSHA = GitHubUrls.requireSha(payload.comment.commit_id);
+			const cloneURL = GitHubUrls.cloneURL(orgId, repoId);
+			const commitURL = GitHubUrls.commitURL(orgId, repoId, commitSHA);
+			const postbackURL = GitHubUrls.commitCommentsURL(orgId, repoId, commitSHA);
+
 			const requester = String(payload.comment.user.login); // .toLowerCase();
 			const message = payload.comment.body;
 
-			let commitURL = payload.comment.html_url; // this is the comment Url
-			commitURL = commitURL.substr(0, commitURL.lastIndexOf("#")); // strip off the comment reference
-
-			// NEXT: need cloneURL
-			const cloneURL = String(payload.repository.clone_url);
-			let orgId;
-			try {
-				orgId = payload.repository.full_name.substr(0, payload.repository.full_name.lastIndexOf(payload.repository.name) - 1);
-				Log.trace(
-					"GitHubUtil::processComment(..) - full_name: " +
-						payload.repository.full_name +
-						"; name: " +
-						payload.repository.name +
-						"; org: " +
-						orgId
-				);
-
-				Log.info(
-					"GitHubUtil::processComment(..) - start; repo: " +
-						payload.repository.name +
-						"; person: " +
-						requester +
-						"; SHA: " +
-						Util.shaHuman(commitSHA)
-				);
-			} catch (err) {
-				Log.warn("GitHubUtil::processComment(..) - failed to parse org: " + err);
-			}
+			Log.info("GitHubUtil::processComment(..) - start; repo: " + repoId + "; person: " + requester + "; SHA: " + Util.shaHuman(commitSHA));
 
 			// Log.trace("GitHubUtil::processComment(..) - 1");
 
@@ -197,8 +186,6 @@ export class GitHubUtil {
 
 			const botName = "@" + Config.getInstance().getProp(ConfigKey.botName).toLowerCase();
 			const botMentioned: boolean = message.toLowerCase().indexOf(botName) >= 0;
-
-			const repoId = payload.repository.name;
 
 			// Log.trace("GitHubUtil::processComment(..) - 3");
 
@@ -284,34 +271,26 @@ export class GitHubUtil {
 			Log.trace("GitHubUtil::processPush(..) - start");
 			const start = Date.now();
 
-			const repo = payload.repository.name;
-			const projectURL = payload.repository.html_url;
-			const cloneURL = payload.repository.clone_url;
+			// NOTE: as in processComment, only identifiers are taken from the payload and each is
+			// checked; the clone, commit and comment URLs are built from configuration (GitHubUrls).
+			const { org, repo } = GitHubUrls.orgAndRepo(payload.repository);
+			const cloneURL = GitHubUrls.cloneURL(org, repo);
 			const ref = payload.ref;
 
 			const cp = new ClassPortal();
 			const pusher = await cp.getPersonId(payload.pusher.name);
-			let org;
-			try {
-				org = payload.repository.full_name.substr(0, payload.repository.full_name.lastIndexOf(repo) - 1);
-				Log.trace("GitHubUtil::processPush(..) - full_name: " + payload.repository.full_name + "; org: " + org + "; name: " + repo);
-			} catch (err) {
-				Log.warn("GitHubUtil::processPush(..) - failed to parse org: " + err);
-			}
 			// Log.trace("GitHubUtil::processPush(..) - processing - repo: " + repo + "; ref: " + ref);
 
 			if (payload.deleted === true && payload.head_commit === null) {
 				// commit deleted a branch, do nothing
-				Log.info("GitHubUtil::processPush(..) - skipped; repo: " + repo + "; branch removed: " + projectURL);
+				Log.info("GitHubUtil::processPush(..) - skipped; repo: " + repo + "; branch removed");
 				return null;
 			}
 
-			let commitURL = "";
-			let commitSHA = "";
+			let pushedSHA: unknown;
 
 			if (typeof payload.commits !== "undefined" && payload.commits.length > 0) {
-				commitSHA = payload.commits[payload.commits.length - 1].id;
-				commitURL = payload.commits[payload.commits.length - 1].url;
+				pushedSHA = payload.commits[payload.commits.length - 1].id;
 				let shas = "";
 				for (const sha of payload.commits) {
 					shas += Util.shaHuman(sha.id) + " ";
@@ -328,10 +307,11 @@ export class GitHubUtil {
 				);
 			} else {
 				// use this one when creating a new branch (may not have any commits)
-				commitSHA = payload.head_commit.id;
-				commitURL = payload.head_commit.url;
-				Log.trace("GitHubUtil::processPush(..) - branch added; repo: " + repo + "; sha: " + Util.shaHuman(commitSHA));
+				pushedSHA = payload.head_commit.id;
+				Log.trace("GitHubUtil::processPush(..) - branch added; repo: " + repo);
 			}
+			const commitSHA = GitHubUrls.requireSha(pushedSHA);
+			const commitURL = GitHubUrls.commitURL(org, repo, commitSHA);
 
 			Log.info(
 				"GitHubUtil::processPush(..) - start; repo: " + repo + "; person: " + pusher?.personId + "; SHA: " + Util.shaHuman(commitSHA)
@@ -358,7 +338,7 @@ export class GitHubUtil {
 				}
 			}
 
-			const postbackURL = payload.repository.commits_url.replace("{/sha}", "/" + commitSHA) + "/comments";
+			const postbackURL = GitHubUrls.commitCommentsURL(org, repo, commitSHA);
 			const pushEvent: CommitTarget = {
 				delivId: backendConfig.defaultDeliverable,
 				repoId: repo,
@@ -413,7 +393,6 @@ export class GitHubUtil {
 				Log.error("GitHubUtil::postMarkdownToGithub(..)  - message.message is required");
 				return false;
 			}
-
 			try {
 				// find a better short string for logging
 				let loggingMessage = message.message;
@@ -443,6 +422,13 @@ export class GitHubUtil {
 			};
 
 			if (Config.getInstance().getProp(ConfigKey.postback) === true) {
+				// NOTE: this request carries the bot token, so the address must be under the
+				// configured GitHub API whatever supplied it: a webhook, a stored record, a caller's
+				// mistake. Checked here, beside the request, rather than trusted from further up.
+				if (GitHubUrls.isApiUrl(message.url) === false) {
+					Log.error("GitHubUtil::postMarkdownToGithub(..) - refused; not under the configured GitHub API: " + message.url);
+					return false;
+				}
 				try {
 					await fetch(message.url, options);
 					const repo = GitHubUtil.commitURLtoRepoName(message.url);

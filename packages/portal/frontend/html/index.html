@@ -9,18 +9,25 @@
 
     <title>Classy</title>
 
+    <!-- The SVG is what modern browsers use; the .ico carries 16/32/48 for the rest, and is
+         also what a browser fetches by convention when no link tag is present at all. Absolute
+         hrefs: pages served from html/{NAME}/ would otherwise look for these beside themselves. -->
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="alternate icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+
     <!-- Onsen !-->
-    <link rel="stylesheet" href="https://unpkg.com/onsenui@2.12.2/css/onsenui.css">
-    <link rel="stylesheet" href="https://unpkg.com/onsenui@2.12.2/css/onsen-css-components.min.css">
-    <script src="https://unpkg.com/onsenui@2.12.2/js/onsenui.min.js"></script>
+    <link rel="stylesheet" href="https://unpkg.com/onsenui@2.12.2/css/onsenui.css" integrity="sha384-PF4EYIgbISjKmNOPqyOV/xTQrPbhXmCYrjEiHJ32ZhmCviLPbdDjOCIrqdS3ETcS" crossorigin="anonymous">
+    <link rel="stylesheet" href="https://unpkg.com/onsenui@2.12.2/css/onsen-css-components.min.css" integrity="sha384-pC8ntxB+IDSbYn0Ewg/fmkLhxTiDrzuC74KaNH5dKLv/InpFZs1N1Aeewy0MpMHf" crossorigin="anonymous">
+    <script src="https://unpkg.com/onsenui@2.12.2/js/onsenui.min.js" integrity="sha384-RnZxel2AReNHKaxrJ3uMjyMg16SqSD7KvX0s77Qe8R4Wzx91GcZdl3vuELwSwS6k" crossorigin="anonymous"></script>
 
     <!-- flatpickr (date picker) script and style -->
-    <script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
+    <script src="https://cdn.jsdelivr.net/npm/flatpickr@4.6.13/dist/flatpickr.min.js" integrity="sha384-5JqMv4L/Xa0hfvtF06qboNdhvuYXUku9ZrhZh3bSk8VXF0A/RuSLHpLsSV9Zqhl6" crossorigin="anonymous"></script>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr@4.6.13/dist/flatpickr.min.css" integrity="sha384-RkASv+6KfBMW9eknReJIJ6b3UnjKOKC5bOUaNgIY778NFbQ8MtWq9Lr/khUgqtTt" crossorigin="anonymous">
 
     <!-- improving select elements -->
-    <link href="https://cdn.jsdelivr.net/npm/tom-select@2.2.1/dist/css/tom-select.css" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/tom-select@2.2.1/dist/js/tom-select.complete.min.js"></script>
+    <link href="https://cdn.jsdelivr.net/npm/tom-select@2.2.1/dist/css/tom-select.css" integrity="sha384-nfU0LDQXM3V3RzfMKnLgL8w4MHzmH5o/dNYbbibU+/LQdjjqtVVN3EQbSbN7NROC" crossorigin="anonymous" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/tom-select@2.2.1/dist/js/tom-select.complete.min.js" integrity="sha384-Ml6vxyaDz7dGhP/KQ/5mfc9RFmSL9/PlxbPiRg6paZRZOo2Y8gxOGrMf8DzlK4Zl" crossorigin="anonymous"></script>
 
     <!-- Local caching for offline testing -->
     <!--

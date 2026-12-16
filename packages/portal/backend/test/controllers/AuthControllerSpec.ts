@@ -5,6 +5,7 @@ import { AuthController } from "@backend/controllers/AuthController";
 import { DatabaseController } from "@backend/controllers/DatabaseController";
 import { PersonController } from "@backend/controllers/PersonController";
 import { Auth } from "@backend/Types";
+import Config, { ConfigKey } from "@common/Config";
 import { TestHarness } from "@common/TestHarness";
 
 import "@common/GlobalSpec"; // load first
@@ -94,6 +95,18 @@ describe("AuthController", () => {
 		const isPriv = await ac.isPrivileged("aUserwhoDoesNotExist_" + Date.now(), ""); // not registered
 		expect(isPriv.isAdmin).to.be.false;
 		expect(isPriv.isStaff).to.be.false;
+	});
+
+	it("Should not treat anyone as the AutoTest service when no AutoTest secret is configured.", async () => {
+		const config = Config.getInstance();
+		const secret = config.getProp(ConfigKey.autotestSecret);
+		try {
+			config.setProp(ConfigKey.autotestSecret, ""); // AUTOTEST_SECRET= in .env
+			const isPriv = await ac.isPrivileged("aUserwhoDoesNotExist_" + Date.now(), "");
+			expect(isPriv.isStaff).to.be.false;
+		} finally {
+			config.setProp(ConfigKey.autotestSecret, secret);
+		}
 	});
 
 	it("Should identify a staff correctly.", async function () {

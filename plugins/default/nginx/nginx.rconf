@@ -34,6 +34,19 @@ http {
 
         resolver 127.0.0.1;
 
+        # The portal's AutoTest routes accept the shared AutoTest secret, which can record grades.
+        # AutoTest calls them on the internal network (BACKEND_URL), so they are not served here...
+        location = /portal/at {
+            return 404;
+        }
+        location /portal/at/ {
+            return 404;
+        }
+        # ...except the grading image routes, which the admin pages use (the portal requires an admin)
+        location /portal/at/docker/ {
+            proxy_pass         "https://portal:<%= ENV["BACKEND_PORT"] %>/portal/at/docker/";
+        }
+
         # pass requests to the portal service (which is automatically defined in the hosts file by docker)
         location / {
             proxy_pass         "https://portal:<%= ENV["BACKEND_PORT"] %>/";

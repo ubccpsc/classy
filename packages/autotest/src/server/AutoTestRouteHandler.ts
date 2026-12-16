@@ -1,8 +1,9 @@
 import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
+import { Secrets } from "@common/Secrets";
 import { CommitTarget } from "@common/types/ContainerTypes";
 import Util from "@common/Util";
-import * as crypto from "crypto";
+import { WebhookSignature } from "@common/WebhookSignature";
 import Docker from "dockerode";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import * as fs from "fs";
@@ -13,6 +14,7 @@ import { AutoTest } from "../autotest/AutoTest";
 import { ClassPortal } from "../autotest/ClassPortal";
 import { MongoDataStore } from "../autotest/DataStore";
 import { GitHubAutoTest } from "../github/GitHubAutoTest";
+import { GitHubUrls } from "../github/GitHubUrls";
 import { GitHubUtil } from "../github/GitHubUtil";
 
 declare module "fastify" {
@@ -27,28 +29,9 @@ declare module "fastify" {
 	}
 }
 
-/**
- * Outcome of the webhook signature check.
- */
-export interface WebhookSignatureResult {
-	verified: boolean;
-	detail: string;
-}
-
 export default class AutoTestRouteHandler {
 	public static docker: Docker = null;
 	public static autoTest: AutoTest = null;
-
-	/**
-	 * Whether a webhook whose signature does not verify should be rejected.
-	 *
-	 * NOTE: false on purpose. verifyWebhookSignature() below is computed and logged for every
-	 * delivery, but the result is _not_ enforced yet: if the check is wrong, enforcing it stops
-	 * all grading silently.
-	 *
-	 * Once deployed, make sure the signature check lines are right before removing this guard.
-	 */
-	private static readonly ENFORCE_WEBHOOK_SIGNATURE: boolean = false;
 
 	public static getDocker(): Docker {
 		if (AutoTestRouteHandler.docker === null) {
@@ -119,116 +102,41 @@ export default class AutoTestRouteHandler {
 			return reply.code(400).send("Failed to process commit: " + msg);
 		};
 
-		const signature = AutoTestRouteHandler.verifyWebhookSignature(request);
-		if (signature.verified === true) {
-			Log.info("AutoTestRouteHandler::postGithubHook(..) - signature check; verified: true; " + signature.detail);
-		} else {
-			// warn rather than error
+		// A delivery is acted on only if GitHub signed it. This used to be computed, logged, and
+		// then ignored (an ENFORCE flag that defaulted to false), which left every event below --
+		// including the ones that clone a repository or post a comment with the bot token -- open
+		// to anyone who could reach the portal's public webhook address. The portal verifies the
+		// same signature before forwarding; this is AutoTest checking for itself.
+		const signature = WebhookSignature.verify(request.rawBody, request.headers, Config.getInstance().getProp(ConfigKey.autotestSecret));
+		if (signature.verified !== true) {
 			Log.warn("AutoTestRouteHandler::postGithubHook(..) - signature check; verified: false; " + signature.detail);
+			return handleError("Invalid payload signature.");
+		}
+		Log.info("AutoTestRouteHandler::postGithubHook(..) - signature check; verified: true; " + signature.detail);
+
+		if (githubEvent === "ping") {
+			// github test packet; use to let the webhooks know we are listening
+			Log.info("AutoTestRouteHandler::postGithubHook() - <200> pong.");
+			return reply.code(200).send("pong");
 		}
 
-		// TODO: once validated that the signatures are right in prod, remove the ENFORCE back channel
-		const secretVerified = signature.verified === true || AutoTestRouteHandler.ENFORCE_WEBHOOK_SIGNATURE === false;
-
-		if (secretVerified === true) {
-			if (githubEvent === "ping") {
-				// github test packet; use to let the webhooks know we are listening
-				Log.info("AutoTestRouteHandler::postGithubHook() - <200> pong.");
-				return reply.code(200).send("pong");
-			}
-
-			// NOTE: awaited rather than left as a floating .then(). Fastify considers the request
-			// finished when the handler resolves, so returning before the webhook completes would
-			// close the response out from under it.
-			Log.trace("AutoTestRouteHandler::postGithubHook() - starting handle");
-			try {
-				const commitEvent = await AutoTestRouteHandler.handleWebhook(githubEvent, body);
-				Log.trace("AutoTestRouteHandler::postGithubHook(..) - done handling event: " + githubEvent);
-				if (commitEvent !== null) {
-					Log.info("AutoTestRouteHandler::postGithubHook() - handle done; took: " + Util.took(start));
-					return reply.code(200).send(commitEvent); // report back our interpretation of the hook
-				}
-				Log.info("AutoTestRouteHandler::postGithubHook() - handle done (branch deleted); took: " + Util.took(start));
-				return reply.code(204).send(); // 204 carries no body
-			} catch (err) {
-				Log.error("AutoTestRouteHandler::postGithubHook() - ERROR: " + err);
-				return handleError(err.message ?? String(err));
-			}
-		}
-
-		return handleError("Invalid payload signature.");
-	}
-
-	/**
-	 * Verifies the HMAC signature GitHub attaches to each webhook delivery.
-	 *
-	 * GitHub signs the exact bytes it sent, so this hashes the untouched payload.
-	 *
-	 * https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries
-	 *
-	 * @param request the inbound webhook request
-	 * @returns {WebhookSignatureResult} whether it verified, and why not if it did not
-	 */
-	private static verifyWebhookSignature(request: FastifyRequest): WebhookSignatureResult {
-		// GitHub sends both; sha256 is current, sha1 is the legacy header older GHE still uses
-		const sha256Header = request.headers["x-hub-signature-256"] as string;
-		const sha1Header = request.headers["x-hub-signature"] as string;
-		const headersSeen = "sha256Header: " + (typeof sha256Header === "string") + "; sha1Header: " + (typeof sha1Header === "string");
-
-		const algorithm = typeof sha256Header === "string" ? "sha256" : "sha1";
-		const provided = typeof sha256Header === "string" ? sha256Header : sha1Header;
-		const rawBody = request.rawBody;
-
-		if (typeof provided !== "string" || provided.length === 0) {
-			return { verified: false, detail: "no signature header present; " + headersSeen };
-		}
-
-		if (typeof rawBody !== "string" || rawBody.length === 0) {
-			// the content type parser did not run, or ran on a body it could not retain
-			return { verified: false, detail: "raw body unavailable; " + headersSeen };
-		}
-
+		// NOTE: awaited rather than left as a floating .then(). Fastify considers the request
+		// finished when the handler resolves, so returning before the webhook completes would
+		// close the response out from under it.
+		Log.trace("AutoTestRouteHandler::postGithubHook() - starting handle");
 		try {
-			const atSecret = Config.getInstance().getProp(ConfigKey.autotestSecret);
-			if (typeof atSecret !== "string" || atSecret.length === 0) {
-				return { verified: false, detail: "autotestSecret is not configured; " + headersSeen };
+			const commitEvent = await AutoTestRouteHandler.handleWebhook(githubEvent, body);
+			Log.trace("AutoTestRouteHandler::postGithubHook(..) - done handling event: " + githubEvent);
+			if (commitEvent !== null) {
+				Log.info("AutoTestRouteHandler::postGithubHook() - handle done; took: " + Util.took(start));
+				return reply.code(200).send(commitEvent); // report back our interpretation of the hook
 			}
-
-			const key = crypto.createHash("sha256").update(atSecret, "utf8").digest("hex");
-			const keyFingerprint = key.substring(0, 8);
-
-			const computed = algorithm + "=" + crypto.createHmac(algorithm, key).update(rawBody, "utf8").digest("hex");
-			const providedBuffer = Buffer.from(provided, "utf8");
-			const computedBuffer = Buffer.from(computed, "utf8");
-			const verified = providedBuffer.length === computedBuffer.length && crypto.timingSafeEqual(providedBuffer, computedBuffer) === true;
-
-			const detail =
-				"algorithm: " +
-				algorithm +
-				"; rawBodyLen: " +
-				rawBody.length +
-				"; keyFingerprint: " +
-				keyFingerprint +
-				"; provided: " +
-				AutoTestRouteHandler.signaturePrefix(provided) +
-				"; computed: " +
-				AutoTestRouteHandler.signaturePrefix(computed);
-
-			return { verified: verified, detail: detail };
+			Log.info("AutoTestRouteHandler::postGithubHook() - handle done (branch deleted); took: " + Util.took(start));
+			return reply.code(204).send(); // 204 carries no body
 		} catch (err) {
-			return { verified: false, detail: "ERROR computing HMAC: " + err.message };
+			Log.error("AutoTestRouteHandler::postGithubHook() - ERROR: " + err);
+			return handleError(err.message ?? String(err));
 		}
-	}
-
-	/**
-	 * Signatures are logged as a short prefix. That is enough to tell "stably different" from
-	 * "different every time" when diagnosing a mismatch, without writing a full MAC to the log.
-	 *
-	 * @param signature the full `algorithm=hex` signature
-	 * @returns {string} the algorithm and the first few digest characters
-	 */
-	private static signaturePrefix(signature: string): string {
-		return signature.substring(0, signature.indexOf("=") + 11) + "...";
 	}
 
 	/**
@@ -290,6 +198,46 @@ export default class AutoTestRouteHandler {
 		return { socketPath: AutoTestRouteHandler.DEFAULT_DOCKER_SOCKET };
 	}
 
+	/**
+	 * Lets a request through only if it carries the AutoTest secret in its `token` header.
+	 *
+	 * The answer for a refusal is the one removeDockerImage has always given, so the portal (and
+	 * the admin UI behind it) sees the same thing from all three image endpoints.
+	 */
+	public static async requireSecret(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+		if (Secrets.matches(request.headers.token, Config.getInstance().getProp(ConfigKey.autotestSecret)) === false) {
+			Log.warn("AutoTestRouteHandler::requireSecret(..) - refused; " + request.method + " " + request.url.split("?")[0]);
+			reply.code(403).send({ success: false, message: "Invalid request (secret mismatch)." });
+		}
+	}
+
+	/**
+	 * The image tags a build may produce: "grader", or "grader:<label>".
+	 *
+	 * This is all the admin UI ever asks for (AdminDeliverablesTab builds "grader" + ":" + label),
+	 * and all that deliverables can select. The daemon is the host's own, though, and a build can
+	 * be tagged anything: "mongo:5.0.14" would replace the image compose starts next.
+	 */
+	private static readonly GRADER_TAG = /^grader(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$/;
+
+	/**
+	 * The remote to hand the daemon for a build: the one asked for, with the image-build token
+	 * added only when it is a repository on the configured GitHub host.
+	 *
+	 * NOTE: the token exists to open private grader repositories on our GitHub. It used to be
+	 * spliced into whatever https:// remote the request named, which sent it to that host.
+	 * Building from somewhere else is still allowed -- public grader repositories are a normal
+	 * thing -- it just happens without our credentials.
+	 */
+	private static remoteWithCredentials(remote: string): string {
+		const config = Config.getInstance();
+		const token = config.hasProp(ConfigKey.githubDockerToken) === true ? config.getProp(ConfigKey.githubDockerToken) : null;
+		if (typeof token !== "string" || token.length === 0 || GitHubUrls.isCloneUrl(remote) === false) {
+			return remote;
+		}
+		return remote.replace("https://", "https://" + token + "@");
+	}
+
 	public static async getDockerImages(request: FastifyRequest, reply: FastifyReply): Promise<FastifyReply> {
 		try {
 			const docker = AutoTestRouteHandler.getDocker();
@@ -322,31 +270,24 @@ export default class AutoTestRouteHandler {
 
 		// NOTE: validation happens before the socket is hijacked below. Once hijacked, Fastify is
 		// out of the picture and there is no way to send a normal error response.
-		if (typeof body?.remote === "undefined") {
-			reply.code(400).send("remote parameter missing");
-			return;
+		for (const name of ["remote", "tag", "file"]) {
+			if (typeof body?.[name] === "undefined") {
+				reply.code(400).send(name + " parameter missing");
+				return;
+			}
+			if (typeof body[name] !== "string" || body[name].length === 0) {
+				reply.code(400).send(name + " parameter must be a non-empty string");
+				return;
+			}
 		}
-		if (typeof body?.tag === "undefined") {
-			reply.code(400).send("tag parameter missing");
-			return;
-		}
-		if (typeof body?.file === "undefined") {
-			reply.code(400).send("file parameter missing");
+		if (AutoTestRouteHandler.GRADER_TAG.test(body.tag) === false) {
+			reply.code(400).send("tag parameter must be 'grader' or 'grader:<label>'");
 			return;
 		}
 
-		const tag = body.tag;
-		const file = body.file;
-		let remote;
-
-		if (Config.getInstance().hasProp(ConfigKey.githubDockerToken) === true) {
-			// repo protected by the githubDockerToken from .env
-			const token = Config.getInstance().getProp(ConfigKey.githubDockerToken);
-			remote = token ? body.remote.replace("https://", "https://" + token + "@") : body.remote;
-		} else {
-			// public repo
-			remote = body.remote;
-		}
+		const tag: string = body.tag;
+		const file: string = body.file;
+		const remote = AutoTestRouteHandler.remoteWithCredentials(body.remote);
 
 		const dockerOptions = { remote, t: tag, dockerfile: file };
 		const reqParams = querystring.stringify(dockerOptions);
@@ -381,35 +322,44 @@ export default class AutoTestRouteHandler {
 
 			const handler = (stream: http.IncomingMessage) => {
 				let heartbeat: NodeJS.Timeout = null;
+				// NOTE: chunks are written by hand rather than stream.pipe()d so each can go through
+				// Config.sanitize() first. The build remote carries githubDockerToken in its URL, and
+				// when the fetch fails Docker echoes that URL back in its error message -- which this
+				// stream then delivered, token included, to the admin's browser and to the log. Docker
+				// emits line-delimited JSON, one message per chunk, so a token does not normally
+				// straddle a chunk boundary.
 				stream.on("data", (chunk: any) => {
-					Log.trace("AutoTestRouteHandler::postDockerImage(..)::stream; chunk:" + chunk.toString());
+					const safe = Config.sanitize(chunk.toString());
+					Log.trace("AutoTestRouteHandler::postDockerImage(..)::stream; chunk:" + safe);
+					reply.raw.write(safe);
 
 					clearInterval(heartbeat); // if a timer exists, cancel it
 					// start a new timer after every chunk to keep stream open
 					heartbeat = setInterval(function () {
 						Log.trace("AutoTestRouteHandler::postDockerImage(..)::stream; - sending heartbeat");
 						const dur = ((Date.now() - start) / 1000).toFixed(0);
-						stream.push('{"stream":"Working... (' + dur + ' seconds elapsed)\\n"}\n'); // send a heartbeat packet
+						reply.raw.write('{"stream":"Working... (' + dur + ' seconds elapsed)\\n"}\n'); // send a heartbeat packet
 					}, 5000); // time between heartbeats
 				});
 				stream.on("end", () => {
 					Log.info("AutoTestRouteHandler::postDockerImage(..)::stream; end: Stream closed after building: " + tag);
 					clearInterval(heartbeat);
-					finish("end"); // pipe() ends the response for us
+					reply.raw.end(); // there is no pipe() to end the response for us any more
+					finish("end");
 				});
 				stream.on("error", (err: any) => {
-					Log.error("AutoTestRouteHandler::postDockerImage(..)::stream; Docker Stream ERROR: " + err);
+					Log.error("AutoTestRouteHandler::postDockerImage(..)::stream; Docker Stream ERROR: " + Config.sanitize(String(err)));
 					clearInterval(heartbeat);
 					reply.raw.end();
 					finish("stream error");
 				});
-				stream.pipe(reply.raw);
 			};
 
 			const dockerReq = http.request(reqOptions, handler);
 			dockerReq.on("error", (err: any) => {
 				// e.g. the daemon socket does not exist; without this the request would hang
-				Log.error("AutoTestRouteHandler::postDockerImage(..) - ERROR contacting Docker: " + err.message);
+				// reqOptions.path carries the remote (and so the token) in its query string
+				Log.error("AutoTestRouteHandler::postDockerImage(..) - ERROR contacting Docker: " + Config.sanitize(String(err.message)));
 				reply.raw.end();
 				finish("request error");
 			});
@@ -433,13 +383,6 @@ export default class AutoTestRouteHandler {
 				throw new Error("Docker image tag not provided.");
 			}
 
-			const providedSecret = request.headers.token;
-			if (Config.getInstance().getProp(ConfigKey.autotestSecret) !== providedSecret) {
-				return reply.code(403).send({ success: false, message: "Invalid request (secret mismatch)." });
-			} else {
-				Log.info("AutoTestRouteHandler::removeDockerImage(..) - valid request; token matched");
-			}
-
 			const images = await docker.listImages({ filters: { reference: ["grader"] } });
 			Log.info("AutoTestRouteHandler::removeDockerImage(..) - # images: " + images.length);
 
@@ -454,13 +397,35 @@ export default class AutoTestRouteHandler {
 			}
 
 			if (imageDescription !== null) {
-				const image = docker.getImage(imageDescription.Id);
-				// Log.warn("AutoTestRouteHandler::removeDockerImage(..) - not removed; not implemented"); // for safety, remove when ready
-				const removeRes = await image.remove();
+				let removeRes: any[];
+				try {
+					// remove by Id: frees the layers when nothing else references them
+					removeRes = await docker.getImage(imageDescription.Id).remove();
+				} catch (err) {
+					// Docker refuses to delete an Id that has dependent child images -- "(HTTP 409)
+					// conflict ... cannot be forced" -- and an instructor who has rebuilt a grading image
+					// has exactly that parent/child chain. What the UI needs is for the tag to go away,
+					// and untagging is always allowed: remove by each RepoTag instead.
+					const tags: string[] = imageDescription.RepoTags ?? [];
+					if (String(err?.message).indexOf("child images") < 0 || tags.length === 0) {
+						throw err;
+					}
+					Log.warn("AutoTestRouteHandler::removeDockerImage(..) - Id has dependent children; untagging instead: " + JSON.stringify(tags));
+					removeRes = [];
+					for (const repoTag of tags) {
+						removeRes.push(...(await docker.getImage(repoTag).remove()));
+					}
+				}
 				// Log.trace("AutoTestRouteHandler::removeDockerImage(..) - image removal result: " + JSON.stringify(removeRes));
 				for (const imgRes of removeRes) {
 					if (typeof imgRes.Deleted === "string" && imgRes.Deleted.indexOf(imageDescription.Id) >= 0) {
 						Log.info("AutoTestRouteHandler::removeDockerImage(..) - image removed successfully: " + imageDescription.Id);
+						success = true;
+					}
+					// an Untagged entry is success too: the tag is gone, which is what the admin asked for.
+					// (An Id with more than one tag answers only Untagged entries even when it has no children.)
+					if (typeof imgRes.Untagged === "string") {
+						Log.info("AutoTestRouteHandler::removeDockerImage(..) - image untagged: " + imgRes.Untagged);
 						success = true;
 					}
 				}

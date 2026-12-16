@@ -60,16 +60,17 @@ export default class Log {
 						LOG_LEVEL = LogLevel.NONE;
 						break;
 					default:
-						LOG_LEVEL = LogLevel.TRACE;
+						// missing or mistyped: TRACE is the most detailed level, so it has to be asked for
+						LOG_LEVEL = LogLevel.INFO;
 				}
 				// console.log("Log::parseLogLevel() - log level: " + LOG_LEVEL);
 				Log.Level = LOG_LEVEL;
 				return LOG_LEVEL;
 			}
 		} catch (_err) {
-			console.log("<E> Log::parseLogLevel() - ERROR; setting to TRACE");
-			Log.Level = LogLevel.TRACE;
-			LOG_LEVEL = LogLevel.TRACE;
+			console.log("<E> Log::parseLogLevel() - ERROR; setting to INFO");
+			Log.Level = LogLevel.INFO;
+			LOG_LEVEL = LogLevel.INFO;
 			return LOG_LEVEL;
 		}
 	}

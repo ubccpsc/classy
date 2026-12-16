@@ -10,6 +10,7 @@ import { Factory } from "@backend/Factory";
 import IREST, { type ClassyRequest } from "@backend/server/IREST";
 import Config, { ConfigKey } from "@common/Config";
 import Log from "@common/Log";
+import { Secrets } from "@common/Secrets";
 import { AutoTestResult } from "@common/types/AutoTestTypes";
 import { CommitTarget } from "@common/types/ContainerTypes";
 import {
@@ -24,8 +25,10 @@ import {
 	Payload,
 } from "@common/types/PortalTypes";
 import Util from "@common/Util";
+import { WebhookSignature } from "@common/WebhookSignature";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import fetch, { RequestInit } from "node-fetch";
+import AdminRoutes from "./AdminRoutes";
 import { RouteUtil } from "./RouteUtil";
 
 /**
@@ -56,10 +59,16 @@ export class AutoTestRoutes implements IREST {
 		// Receives GitHub webhook events (commit/push events) and forwards them to AutoTest
 		server.post("/portal/githubWebhook", AutoTestRoutes.githubWebhook);
 
-		// Receives Grading Image admin events, and forwards them to AutoTest
-		server.get("/portal/at/docker/images", AutoTestRoutes.getDockerImages);
-		server.delete("/portal/at/docker/image/:tag", AutoTestRoutes.deleteDockerImage);
-		server.post("/portal/at/docker/image", AutoTestRoutes.postDockerImage);
+		// Grading image administration, forwarded to AutoTest: these list and delete images on the
+		// host's Docker daemon and start builds on it, so they are admin-only.
+		//
+		// NOTE: the guard is the one every other admin route uses, which checks the caller's token.
+		// These three used to be registered bare, each handler doing its own check -- and that check
+		// looked up the `user` header and asked whether that person was an admin, without ever
+		// asking whether the caller was that person.
+		server.get("/portal/at/docker/images", { preHandler: AdminRoutes.isAdmin }, AutoTestRoutes.getDockerImages);
+		server.delete("/portal/at/docker/image/:tag", { preHandler: AdminRoutes.isAdmin }, AutoTestRoutes.deleteDockerImage);
+		server.post("/portal/at/docker/image", { preHandler: AdminRoutes.isAdmin }, AutoTestRoutes.postDockerImage);
 	}
 
 	/**
@@ -70,8 +79,7 @@ export class AutoTestRoutes implements IREST {
 	 * @returns {Promise<void>} sends a 400 to stop the chain, or returns to continue
 	 */
 	public static async isAutoTest(req: ClassyRequest, res: FastifyReply): Promise<void> {
-		const providedSecret = req.headers.token;
-		if (Config.getInstance().getProp(ConfigKey.autotestSecret) !== providedSecret) {
+		if (Secrets.matches(req.headers.token, Config.getInstance().getProp(ConfigKey.autotestSecret)) === false) {
 			// NOTE: the provided value is deliberately not echoed back or logged; it is
 			// caller-supplied and reflecting it just puts noise (or someone else's token) in
 			// the logs and the response body.
@@ -389,16 +397,41 @@ export class AutoTestRoutes implements IREST {
 	}
 
 	/**
-	 * This route forwards GitHub webhooks from the public-facing backend
-	 * to the AutoTest endpoint (which is internal and protected).
+	 * The headers of a webhook delivery that are passed on to AutoTest: the body's type, the kind
+	 * of event, and the signatures AutoTest verifies for itself. Nothing else on the inbound
+	 * request (cookies, tokens, forwarding headers, the Host) reaches the internal network.
+	 */
+	private static readonly WEBHOOK_HEADERS = ["content-type", "x-github-event", "x-hub-signature", "x-hub-signature-256"];
+
+	/**
+	 * Receives GitHub webhooks on the public-facing backend and hands them to AutoTest, which is
+	 * internal.
+	 *
+	 * NOTE: this address is public, so the delivery's signature is checked here, before anything
+	 * is forwarded; an unsigned or wrongly signed request gets a 401 and goes no further. It used
+	 * to forward whatever arrived and leave the decision to AutoTest, which computed the signature
+	 * and then accepted the delivery either way.
 	 *
 	 * @param req
 	 * @param res
-	 * @param next
 	 */
 	public static async githubWebhook(req: ClassyRequest, res: FastifyReply): Promise<void> {
 		Log.info("AutoTestRoutes::githubWebhook(..) - start");
 		const start = Date.now();
+
+		const signature = WebhookSignature.verify(req.rawBody, req.headers, Config.getInstance().getProp(ConfigKey.autotestSecret));
+		if (signature.verified !== true) {
+			// info, not error: the address is public and will be probed. The delivery id is what
+			// GitHub lists under a hook's Recent Deliveries, for telling a probe from a hook whose
+			// secret is out of date.
+			const delivery = String(req.headers["x-github-delivery"] ?? "none")
+				.replace(/[^A-Za-z0-9-]/g, "")
+				.substring(0, 64);
+			Log.info("AutoTestRoutes::githubWebhook(..) - refused; signature not verified; delivery: " + delivery + "; " + signature.detail);
+			const payload: Payload = { failure: { message: "Invalid webhook signature.", shouldLogout: false } };
+			res.code(401).send(payload);
+			return;
+		}
 
 		try {
 			const succ = await AutoTestRoutes.handleWebhook(req);
@@ -423,8 +456,12 @@ export class AutoTestRoutes implements IREST {
 	}
 
 	/**
-	 * Forwards Webhook to AutoTest if it is from a valid host. Returns the processed body
-	 * to GitHub, so we can debug the contents in the GitHub webhook view, if needed.
+	 * Forwards a verified webhook to AutoTest. Returns the outcome to GitHub, so it can be seen
+	 * in the GitHub webhook view, if needed.
+	 *
+	 * NOTE: the body is forwarded exactly as it was received (req.rawBody), not re-serialised from
+	 * the parsed object. AutoTest verifies the same signature, and a signature is over bytes:
+	 * JSON.stringify(JSON.parse(body)) is usually, but not always, the same bytes.
 	 *
 	 * @param req
 	 * @returns {Promise<{}>}
@@ -433,14 +470,19 @@ export class AutoTestRoutes implements IREST {
 		Log.trace("AutoTestRoutes::handleWebhook(..) - start");
 		const start = Date.now();
 
-		const headers = JSON.stringify(req.headers);
-		const config = Config.getInstance();
-		const atHost = config.getProp(ConfigKey.autotestUrl);
-		const url = atHost + ":" + config.getProp(ConfigKey.autotestPort) + "/githubWebhook";
+		const headers: { [name: string]: string } = {};
+		for (const name of AutoTestRoutes.WEBHOOK_HEADERS) {
+			const value = req.headers[name];
+			if (typeof value === "string") {
+				headers[name] = value;
+			}
+		}
+
+		const url = AutoTestRoutes.autoTestUrl("/githubWebhook");
 		const options: RequestInit = {
 			method: "POST",
-			headers: JSON.parse(headers), // use GitHub headers
-			body: JSON.stringify(req.body),
+			headers: headers,
+			body: req.rawBody,
 		};
 		const res = await fetch(url, options);
 		/* istanbul ignore next: braces needed for ignore (not reachable except when deployed) */
@@ -450,88 +492,61 @@ export class AutoTestRoutes implements IREST {
 				Log.trace("AutoTestRoutes::handleWebhook(..) - done; took: " + Util.took(start));
 				return res.ok;
 			} else {
-				const err = await res.json();
-				const msg = "AutoTestRoutes::handleWebhook(..) - ERROR: " + JSON.stringify(err);
+				// AutoTest answers a rejected delivery with plain text, not JSON
+				const err = await res.text();
+				const msg = "AutoTestRoutes::handleWebhook(..) - ERROR: " + err.substring(0, 500);
 				throw new Error(msg);
 			}
 		}
 	}
 
+	/**
+	 * The address of a path on the AutoTest service.
+	 */
+	private static autoTestUrl(path: string): string {
+		const config = Config.getInstance();
+		return config.getProp(ConfigKey.autotestUrl) + ":" + config.getProp(ConfigKey.autotestPort) + path;
+	}
+
+	/**
+	 * What the portal presents to AutoTest's image endpoints: the shared secret, and nothing else.
+	 *
+	 * NOTE: the caller has already been checked (AdminRoutes.isAdmin, on the route), so from here
+	 * the request is the portal's own. It used to be the admin's request passed along, headers and
+	 * all, which put their session token and cookies on the internal network and into the logs.
+	 */
+	private static autoTestHeaders(): { [name: string]: string } {
+		return { token: Config.getInstance().getProp(ConfigKey.autotestSecret) };
+	}
+
 	public static async getDockerImages(req: ClassyRequest, res: FastifyReply): Promise<void> {
 		Log.info("AutoTestRoutes::getDockerImages(..) - start");
 		try {
-			const config = Config.getInstance();
+			// req.url rather than a fixed path: the ?filters= query has to reach AutoTest
+			const url = AutoTestRoutes.autoTestUrl(req.url.replace("/portal/at", ""));
+			const atResponse = await fetch(url, { method: "GET", headers: AutoTestRoutes.autoTestHeaders() });
+			Log.info("AutoTestRoutes::getDockerImages(..) - done; isOk: " + atResponse.ok);
 
-			const githubId = req.headers.user;
-			const pc = new PersonController();
-			const person = await pc.getGitHubPerson(githubId);
-			const privileges = await new AuthController().personPrivileged(person);
-
-			if (typeof githubId === "undefined" || person === null) {
-				throw new Error("Valid user parameter not provided");
+			if (!atResponse.ok) {
+				throw new Error("AutoTestRoutes::getDockerImages(..) - ERROR sending request to AutoTest service; status: " + atResponse.status);
 			}
 
-			if (!privileges.isAdmin) {
-				Log.warn("AutoTestRoutes::getDockerImages(..) - AUTHORIZATION FAILURE " + githubId + " is not an admin.");
-				return res.code(401).send();
-			}
-
-			try {
-				const atHost = config.getProp(ConfigKey.autotestUrl);
-				const url = atHost + ":" + config.getProp(ConfigKey.autotestPort) + req.url.replace("/portal/at", "");
-				const options: RequestInit = {
-					method: "GET",
-				};
-
-				Log.trace("AutoTestRoutes::getDockerImages(..) - requesting; options: " + JSON.stringify(options));
-				const atResponse = await fetch(url, options);
-				Log.info("AutoTestRoutes::getDockerImages(..) - done; isOk: " + atResponse.ok);
-
-				if (!atResponse.ok) {
-					throw new Error("AutoTestRoutes::getDockerImages(..) - ERROR sending request to AutoTest service;" + " status: " + res.status);
-				}
-
-				const body = await atResponse.json();
-				res.code(200).send(body);
-			} catch (err) {
-				Log.error("AutoTestRoutes::getDockerImages(..) - ERROR Sending request to AutoTest service. " + err);
-				// TODO: this suggests a backend configuration problem and should be exposed to the user
-				res.code(500).send();
-			}
+			const body = await atResponse.json();
+			res.code(200).send(body);
 		} catch (err) {
-			Log.error("AutoTestRoutes::getDockerImages(..) - ERROR " + err);
-			res.code(400).send();
+			Log.error("AutoTestRoutes::getDockerImages(..) - ERROR Sending request to AutoTest service. " + err);
+			// TODO: this suggests a backend configuration problem and should be exposed to the user
+			res.code(500).send();
 		}
 	}
 
 	public static async deleteDockerImage(req: ClassyRequest, res: FastifyReply): Promise<void> {
 		try {
-			const config = Config.getInstance();
-
 			Log.info("AutoTestRoutes::deleteDockerImage(..) - start; tag: " + req.params.tag);
-			const githubId = req.headers.user;
-			const pc = new PersonController();
-			const person = await pc.getGitHubPerson(githubId);
-			const privileges = await new AuthController().personPrivileged(person);
 
-			if (typeof githubId === "undefined" || person === null) {
-				throw new Error("Valid user parameter not provided");
-			}
-
-			if (!privileges.isAdmin) {
-				Log.warn("AutoTestRoutes::deleteDockerImage(..) - AUTHORIZATION FAILURE " + githubId + " is not an admin.");
-				return res.code(401).send();
-			}
-
-			const atHost = config.getProp(ConfigKey.autotestUrl);
-			const url = atHost + ":" + config.getProp(ConfigKey.autotestPort) + req.url.replace("/portal/at", "");
-			const options: RequestInit = {
-				method: "DELETE",
-				headers: { token: Config.getInstance().getProp(ConfigKey.autotestSecret) },
-			};
-
+			const url = AutoTestRoutes.autoTestUrl(req.url.replace("/portal/at", ""));
 			Log.info("AutoTestRoutes::deleteDockerImage(..) - requesting; url: " + url);
-			const atResponse = await fetch(url, options);
+			const atResponse = await fetch(url, { method: "DELETE", headers: AutoTestRoutes.autoTestHeaders() });
 			Log.info("AutoTestRoutes::deleteDockerImage(..) - done; isOk: " + atResponse.ok);
 			const body = await atResponse.json();
 			const status = atResponse.status;
@@ -566,41 +581,22 @@ export class AutoTestRoutes implements IREST {
 	 *
 	 * NOTE: this pipes to the raw Node response. Fastify will not let a handler write to the
 	 * socket directly, so reply.hijack() is called first to take the reply out of its hands --
-	 * after which nothing may call reply.send(). Validation therefore has to happen *before* the
-	 * hijack, which is why the authorization checks below all return early.
+	 * after which nothing may call reply.send(). Anything that can fail with an ordinary error
+	 * response therefore has to happen *before* the hijack.
 	 */
 	public static async postDockerImage(req: ClassyRequest, res: FastifyReply): Promise<void> {
 		Log.info("AutoTestRoutes::postDockerImage(..) - start");
 		try {
-			const githubId = req.headers.user as string;
-			const pc = new PersonController();
-			const person = await pc.getGitHubPerson(githubId);
-			const privileges = await new AuthController().personPrivileged(person);
-
-			if (typeof githubId === "undefined" || person === null) {
-				throw new Error("Valid user parameter not provided");
-			}
-
-			const headers = JSON.stringify(req.headers);
 			const options: RequestInit = {
 				method: "POST",
 				body: JSON.stringify(req.body),
-				headers: JSON.parse(headers),
+				headers: { ...AutoTestRoutes.autoTestHeaders(), "Content-Type": "application/json" },
 			};
-
-			if (!privileges.isAdmin) {
-				Log.warn("AutoTestRoutes::postDockerImage(..) - AUTHORIZATION FAILURE " + githubId + " is not an admin.");
-				return res.code(401).send();
-			}
-
-			const config = Config.getInstance();
-			const atHost = config.getProp(ConfigKey.autotestUrl);
-			const url = atHost + ":" + config.getProp(ConfigKey.autotestPort) + "/docker/image";
 
 			// Request native replaced with fetch. See https://github.com/node-fetch/node-fetch#streams
 			try {
-				Log.info("AutoTestRoutes::postDockerImage(..) - requesting; opts: " + JSON.stringify(options));
-				const atResponse = await fetch(url, options);
+				Log.info("AutoTestRoutes::postDockerImage(..) - requesting");
+				const atResponse = await fetch(AutoTestRoutes.autoTestUrl("/docker/image"), options);
 
 				// hand the socket over; after this point the reply is ours to write and close
 				res.hijack();
@@ -626,14 +622,6 @@ export class AutoTestRoutes implements IREST {
 				if (!atResponse.ok) {
 					throw Error("AutoTestRoutes::postDockerImage(..) - ERROR Forwarding body to AutoTest service, code: " + atResponse.status);
 				}
-				Log.trace("AutoTestRoutes::postDockerImage(..) - before pipe");
-				// atResponse.body.pipe(res);
-				Log.trace("AutoTestRoutes::postDockerImage(..) - after pipe");
-				// Need this line to keep the connection to the browser
-				// alive until the stream has responded
-				// res.write(""); // keep alive
-
-				Log.trace("AutoTestRoutes::postDockerImage(..) - after write");
 			} catch (err) {
 				Log.error("AutoTestRoutes::postDockerImage(..) - ERROR Receiving response from AutoTest service. " + err);
 				// if the stream was already hijacked the reply is gone, so end the socket instead
@@ -663,9 +651,7 @@ export class AutoTestRoutes implements IREST {
 		Log.info("AutoTestRoutes::checkATStatus(..) - start");
 		const start = Date.now();
 
-		const config = Config.getInstance();
-		const atHost = config.getProp(ConfigKey.autotestUrl);
-		const url = atHost + ":" + config.getProp(ConfigKey.autotestPort) + "/status";
+		const url = AutoTestRoutes.autoTestUrl("/status");
 		const options: RequestInit = {
 			method: "GET",
 		};

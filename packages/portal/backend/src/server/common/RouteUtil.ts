@@ -58,6 +58,33 @@ export class RouteUtil {
 	 * @param res
 	 * @returns {void}
 	 */
+	/**
+	 * The largest file an admin can upload (a classlist or grade CSV, a zip of handback files).
+	 *
+	 * NOTE: @fastify/multipart caps a file at Fastify's bodyLimit unless told otherwise, and that
+	 * is 1 MiB: enough for a classlist, but a grade CSV with a feedback comment per student passes
+	 * it easily, and failed with a bare "request file too large". The nginx proxy in front of the
+	 * portal has its own cap (client_max_body_size in packages/proxy/proxy.conf), which must be at
+	 * least this or nginx answers 413 before the request gets here.
+	 */
+	public static readonly MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+
+	/**
+	 * Saves a multipart request's files to disk (see AdminRoutes.getUploadedFilePath for why they
+	 * go to disk), turning the size-limit failure into a message that says what the limit is.
+	 */
+	public static async saveUploads(req: ClassyRequest): Promise<{ files: any[] }> {
+		try {
+			return await req.saveRequestFiles();
+		} catch (err) {
+			if (err?.code === "FST_REQ_FILE_TOO_LARGE") {
+				const mb = Math.round(RouteUtil.MAX_UPLOAD_BYTES / (1024 * 1024));
+				throw new Error("the uploaded file is larger than the " + mb + " MB limit");
+			}
+			throw err;
+		}
+	}
+
 	public static handleError(source: string, code: number, msg: string, res: FastifyReply): void {
 		const payload: Payload = { failure: { message: msg, shouldLogout: false } };
 		if (code === 401 || code < 400) {
@@ -80,9 +107,15 @@ export class RouteUtil {
 			let user = req.headers.user;
 			let token = req.headers.token;
 
-			// fallback to getting token from cookies
-			// this is useful for providing links in for attachments, but also might become the default in the future
-			if ((typeof user === "undefined" || typeof token === "undefined") && typeof req.headers.cookie !== "undefined") {
+			// fallback to getting token from cookies, for links (run output, handback files, the stdio
+			// viewer), which cannot carry headers and are always GETs. Anything else must send the headers:
+			// a page on another origin can get a browser to send the cookie, but it cannot add headers
+			// without a CORS preflight, which only the portal's own origin passes (see BackendServer).
+			if (
+				(typeof user === "undefined" || typeof token === "undefined") &&
+				req.method === "GET" &&
+				typeof req.headers.cookie !== "undefined"
+			) {
 				// the following snippet is a tiny modification based on a snippet in App.validateCredentials()
 				// https://github.com/ubccpsc/classy/blob/bbe1d564f21d828101935892103b51453ed7863f/
 				// packages/portal/frontend/src/app/App.ts#L200
