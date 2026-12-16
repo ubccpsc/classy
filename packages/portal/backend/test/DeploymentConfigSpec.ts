@@ -61,6 +61,26 @@ describe("Deployment configuration", function () {
 	});
 
 	/**
+	 * A bare `mongo` in a documented command means whatever is newest, and a newer server will not
+	 * open a data folder written by an older one.
+	 */
+	it("Should name the deployed MongoDB version in every documented command that starts a database.", function () {
+		const deployed = fs.readFileSync(root + "/docker-compose.yml", "utf8").match(/\bimage:\s*(mongo\S*)/)[1];
+		const commands: string[] = [];
+		for (const file of fs.readdirSync(root + "/docs", { recursive: true }) as string[]) {
+			if (file.endsWith(".md")) {
+				// e.g. `docker run -p 27017:27017 mongo:8.0.40`
+				const found = fs.readFileSync(root + "/docs/" + file, "utf8").match(/docker run [^`\n]*\bmongo\b[^\s`]*/g) ?? [];
+				commands.push(...found.map((command) => file + ": " + command));
+			}
+		}
+		expect(commands, "setup: found the documented commands").to.have.length.greaterThan(3);
+		for (const command of commands) {
+			expect(command.endsWith(" " + deployed), command).to.equal(true);
+		}
+	});
+
+	/**
 	 * AutoTest calls the portal's /portal/at routes on the internal network (BACKEND_URL), and they
 	 * accept the shared AutoTest secret, which can record grades. Nothing outside needs them except
 	 * the grading image routes the admin pages use, so the proxy answers the rest itself.
