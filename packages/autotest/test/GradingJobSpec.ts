@@ -1,5 +1,7 @@
 import { GradingJob } from "@autotest/autotest/GradingJob";
+import AutoTestRouteHandler from "@autotest/server/AutoTestRouteHandler";
 import Config, { ConfigKey } from "@common/Config";
+import { TestHarness } from "@common/TestHarness";
 import { ContainerInput, ContainerState, GradeReport } from "@common/types/ContainerTypes";
 import { expect } from "chai";
 import { execFileSync } from "child_process";
@@ -551,6 +553,103 @@ describe("GradingJob", function () {
 			expect(result.output.postbackOnComplete, "the student must be told").to.be.true;
 			expect(await fs.pathExists(job.path + "/student/big.bin"), "the output must not be kept").to.be.false;
 			expect(await fs.pathExists(job.path + "/staff/stdio.txt"), "the container log stays for staff").to.be.true;
+		});
+
+		/**
+		 * The same run with nothing faked: a real container is created, limited, attached to,
+		 * waited on and stopped through the Docker library. Every test above would still pass if
+		 * that library stopped doing any of those things.
+		 */
+		describe("with a real container", function () {
+			const IMAGE = "classy-test-grader";
+			const hostDir = Config.getInstance().getProp(ConfigKey.hostDir);
+			let builtImage = false;
+			let createdNetwork = false;
+
+			before(function () {
+				TestHarness.requiresDocker(this);
+				this.timeout(TestHarness.TIMEOUTLONG);
+
+				// a grader that says what it was limited to and exits 3, or hangs when asked to
+				const dir = fs.mkdtempSync(Config.getInstance().getProp(ConfigKey.persistDir) + "/grader-image-");
+				const script = [
+					'if [ "$ASSIGNMENT" = "hang" ]; then trap "exit 0" TERM; sleep 600 & wait; fi',
+					"echo written to stdout",
+					"echo written to stderr >&2",
+					'echo "memory $(cat /sys/fs/cgroup/memory.max)"',
+					'echo "pids $(cat /sys/fs/cgroup/pids.max)"',
+					'echo "cpu $(cat /sys/fs/cgroup/cpu.max)"',
+					"exit 3",
+				];
+				fs.writeFileSync(dir + "/Dockerfile", "FROM alpine:3.24\nCMD " + script.join("; ") + "\n");
+				execFileSync("docker", ["build", "--quiet", "--tag", IMAGE, dir]);
+				builtImage = true;
+				fs.removeSync(dir);
+
+				try {
+					execFileSync("docker", ["network", "inspect", "grading_net"], { stdio: "ignore" });
+				} catch (_err) {
+					execFileSync("docker", ["network", "create", "grading_net"]);
+					createdNetwork = true;
+				}
+				// the daemon mounts the run directory by its path on the host, which in a test is
+				// the path this process uses
+				Config.getInstance().setProp(ConfigKey.hostDir, Config.getInstance().getProp(ConfigKey.persistDir));
+			});
+
+			after(function () {
+				Config.getInstance().setProp(ConfigKey.hostDir, hostDir);
+				if (createdNetwork === true) {
+					execFileSync("docker", ["network", "rm", "grading_net"]);
+				}
+				if (builtImage === true) {
+					execFileSync("docker", ["image", "rm", IMAGE]);
+				}
+			});
+
+			async function realJob(delivId: string, maxExecTime: number): Promise<GradingJob> {
+				const input = JSON.parse(JSON.stringify(TestData.inputRecordA)) as ContainerInput;
+				input.target.commitSHA = "realspec" + Date.now() + Math.floor(Math.random() * 100000);
+				input.target.delivId = delivId;
+				input.containerConfig.dockerImage = IMAGE;
+				input.containerConfig.maxExecTime = maxExecTime;
+
+				const job = new GradingJob(input);
+				await fs.emptyDir(job.path);
+				await fs.mkdirp(job.path + "/staff");
+				await fs.mkdirp(job.path + "/assn");
+				await fs.writeJson(job.path + "/staff/report.json", goodReport);
+				created.push(job.path);
+				return job;
+			}
+
+			it("Should run the grader under its limits, keep what it prints, and act on its exit code.", async function () {
+				const job = await realJob("d0", 60);
+
+				const result = await job.run(AutoTestRouteHandler.getDocker());
+
+				const stdio = fs.readFileSync(job.path + "/staff/stdio.txt", "utf8").split("\n");
+				expect(stdio).to.include("written to stdout");
+				expect(stdio).to.include("written to stderr");
+				expect(stdio, "the memory limit, in bytes").to.include("memory " + GradingJob.MAX_MEMORY_BYTES);
+				expect(stdio, "the process limit").to.include("pids " + GradingJob.MAX_PIDS);
+				expect(stdio, "one core: the whole of each 100ms period").to.include("cpu 100000 100000");
+				// the grader exited 3: a report was there to read, and a non-zero exit posts it back
+				expect(result.output.state).to.equal(ContainerState.SUCCESS);
+				expect(result.output.postbackOnComplete).to.be.true;
+			}).timeout(TestHarness.TIMEOUTLONG);
+
+			it("Should stop a grader that runs past its time limit.", async function () {
+				const job = await realJob("hang", 2);
+
+				const result = await job.run(AutoTestRouteHandler.getDocker());
+
+				expect(result.output.state).to.equal(ContainerState.TIMEOUT);
+				const running = execFileSync("docker", ["ps", "--quiet", "--filter", "ancestor=" + IMAGE])
+					.toString()
+					.trim();
+				expect(running, "the container must be gone, not left running").to.equal("");
+			}).timeout(TestHarness.TIMEOUTLONG);
 		});
 	});
 
