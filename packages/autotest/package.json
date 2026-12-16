@@ -20,7 +20,7 @@
         "dotenv": "^17.4.2",
         "fastify": "^5.12.9",
         "fs-extra": "^5.0.0",
-        "mongodb": "^4.17.0",
+        "mongodb": "^7.10.1",
         "node-fetch": "^2.6.7",
         "tsconfig-paths": "^3.9.0"
     },
