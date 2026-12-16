@@ -36,6 +36,7 @@ A CRON job is configured to automatically back up the database and grading run d
   - Script: `/opt/classy-scripts/archive-classy-runs.sh`
 - [ ] Once database has been backed-up, host MongoDB volume mount location has been deleted
   - Command: `rm -rf /var/opt/classy/db/*`
+  - This step is required, not just tidy, when the update for the new term changes the MongoDB version (the `image:` of the `db` service in `docker-compose.yml`): a newer MongoDB refuses to start on a folder an older one wrote, and the `db` container exits with `Wrong mongod version`. To keep the old data readable instead of deleting it, stop Classy, rename the folder (e.g. `mv /var/opt/classy/db /var/opt/classy/db-5.0`) and create an empty `db` folder owned by the user Classy runs as; the renamed folder can only be opened by the MongoDB version that wrote it.
 - [ ] Once grading runs have been archived, host filesystem run have been deleted
   - Command: `rm -rf /var/opt/classy/runs/*`
 - [ ] ClassList API **sections** and **term** have been updated in `/opt/classy/.env` file.
