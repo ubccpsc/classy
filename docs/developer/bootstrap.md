@@ -89,7 +89,7 @@ In WebStorm, create a Mocha target with node options `-r tsconfig-paths/register
 - **`strict` is pinned to `false`** in each `tsconfig.json` to keep pre-7 semantics. Turning it on
   surfaces roughly 1250 null/undefined diagnostics, so treat that as its own project.
 - **`esModuleInterop` is always on and cannot be disabled.** CommonJS packages that are called or
-  constructed (`supertest`, `dockerode`, `csv-parse`, `client-oauth2`, `moment`, `parse-link-header`)
+  constructed (`supertest`, `dockerode`, `csv-parse`, `moment`, `parse-link-header`)
   must use `import x from "y"`, not `import * as x from "y"`.
 - The compiler is a native binary with no JavaScript API, so tools built on it do not work: `ts-loader`,
   `tsconfig-paths-webpack-plugin`, `tslint`, and `ts-node`. Linting and formatting run through Biome
