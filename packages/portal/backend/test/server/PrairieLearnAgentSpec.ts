@@ -663,6 +663,32 @@ describe("PrairieLearnAgent", function () {
 		expect(second.instancesSynced).to.equal(0);
 	});
 
+	/**
+	 * Every sync asks, for every instance PrairieLearn lists, whether it has been synced before. Asked
+	 * of the database one instance at a time, the time a sync takes grows with the square of the
+	 * term's activity; the watermarks are few and small, so one read answers for all of them.
+	 */
+	it("Should read its watermarks once per sync, however many instances there are.", async function () {
+		const instances = ["90001", "90002", "90003"].map((id) => instance({ assessment_instance_id: id }));
+		const agent = new PrairieLearnAgent(fetcherFor(instances, []));
+		await agent.sync(TestHarness.ADMIN1.id);
+
+		let reads = 0;
+		const real = dc.getCollection;
+		dc.getCollection = async function (name: string, ...rest: any[]) {
+			reads += name === "jobWatermarks" ? 1 : 0;
+			return real.call(dc, name, ...rest);
+		};
+		let second;
+		try {
+			second = await agent.sync(TestHarness.ADMIN1.id);
+		} finally {
+			dc.getCollection = real;
+		}
+		expect(second.instancesSkipped, "setup: every instance was recognized as unchanged").to.equal(3);
+		expect(reads).to.equal(1);
+	});
+
 	describe("reinterpret", function () {
 		it("Should rebuild stored reports from the archived payload, without touching PrairieLearn.", async function () {
 			const inst = instance({ assessment_instance_id: "reinterp", assessment_label: DELIV_ID });

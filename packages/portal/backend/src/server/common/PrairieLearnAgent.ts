@@ -335,6 +335,9 @@ export class PrairieLearnAgent {
 		// unchanged instance eligible for resync
 		const deliverables = await this.resolveDeliverables();
 
+		// read once, not per instance: there is one for every instance the term has produced
+		const watermarks = await this.readWatermarks();
+
 		// enumerate; this is the only place modified_at is exposed
 		const pending: PLAssessmentInstance[] = [];
 		for (const assessment of assessments) {
@@ -350,7 +353,7 @@ export class PrairieLearnAgent {
 				// reported in summary.unmatchedUids instead.
 				const close = deliverables.get(instance.assessment_label)?.closeTimestamp ?? Number.MAX_SAFE_INTEGER;
 				const traced = this.isTraced(trace, instance.user_uid);
-				const existing = await this.readWatermark(instance);
+				const existing = watermarks.get(instance.assessment_instance_id) ?? null;
 				if (traced === true) {
 					Log.info(
 						"PrairieLearnAgent::TRACE( " +
@@ -1137,8 +1140,12 @@ export class PrairieLearnAgent {
 	/**
 	 * Whether this instance has already been synced at its current modified_at.
 	 */
-	private async readWatermark(instance: PLAssessmentInstance): Promise<PrairieLearnWatermark | null> {
-		return await this.db.getJobWatermark<PrairieLearnWatermark>(PrairieLearnAgent.WATERMARK_KIND, instance.assessment_instance_id);
+	/**
+	 * @returns every watermark this agent has written, by assessment instance id
+	 */
+	private async readWatermarks(): Promise<Map<string, PrairieLearnWatermark>> {
+		const marks = await this.db.getJobWatermarks<PrairieLearnWatermark>(PrairieLearnAgent.WATERMARK_KIND);
+		return new Map(marks.map((mark) => [mark.key, mark]));
 	}
 
 	private isUnchanged(existing: PrairieLearnWatermark, instance: PLAssessmentInstance, closeTimestamp: number): boolean {
