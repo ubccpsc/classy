@@ -1187,8 +1187,8 @@ export class PrairieLearnAgent {
 	}
 
 	/**
-	 * The real network fetcher. Untested by design, as fetchClasslist is: it contains no logic, and
-	 * exercising it would need either a live PrairieLearn or a mocking library the repo does not have.
+	 * The real network fetcher. Only its handling of a refusal is tested (against a local server);
+	 * the rest contains no logic, and exercising it would need a live PrairieLearn.
 	 */
 	private async defaultFetcher(path: string): Promise<any> {
 		const c = Config.getInstance();
@@ -1209,7 +1209,10 @@ export class PrairieLearnAgent {
 			throw new Error("PrairieLearn rejected the token (401); regenerate PRAIRIELEARN_TOKEN");
 		}
 		if (res.status === 403) {
-			throw new Error("PrairieLearn denied access (403); check PRAIRIELEARN_COURSE_INSTANCE_ID");
+			// also what a correct instance answers while the token's owner is locked into a PrairieTest session
+			throw new Error(
+				"PrairieLearn denied access (403); check PRAIRIELEARN_COURSE_INSTANCE_ID, and that the token's owner has no active PrairieTest session"
+			);
 		}
 		if (res.ok === false) {
 			throw new Error("PrairieLearn request failed; status: " + res.status + "; path: " + path);

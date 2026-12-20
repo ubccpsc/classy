@@ -20,6 +20,8 @@ import {
 import { Person, PersonKind } from "@backend/Types";
 
 import * as fs from "fs";
+import * as http from "http";
+import { AddressInfo } from "net";
 
 /**
  * Tests for the PrairieLearn grade connector.
@@ -133,6 +135,32 @@ describe("PrairieLearnAgent", function () {
 		// a blank value in .env must not look configured; the message has to name the real fix
 		expect(ex).to.not.be.null;
 		expect(ex.message).to.contain("not configured");
+	});
+
+	/**
+	 * PrairieLearn answers 403 for a wrong course instance, and also for a correct one while the
+	 * token's owner has a PrairieTest session open: it locks that account out of everything else.
+	 * The second cause has nothing to do with .env, so the message has to name it.
+	 */
+	it("Should say what to check when PrairieLearn denies access.", async function () {
+		const server = http.createServer((_req, res) => res.writeHead(403).end());
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const saved = Config.getInstance().getProp(ConfigKey.prairieLearnUrl);
+		Config.getInstance().setProp(ConfigKey.prairieLearnUrl, "http://127.0.0.1:" + (server.address() as AddressInfo).port);
+
+		let ex = null;
+		try {
+			await new PrairieLearnAgent().sync(TestHarness.ADMIN1.id);
+		} catch (err) {
+			ex = err;
+		} finally {
+			Config.getInstance().setProp(ConfigKey.prairieLearnUrl, saved);
+			server.close();
+		}
+		expect(ex).to.not.be.null;
+		expect(ex.message).to.contain("403");
+		expect(ex.message).to.contain("PRAIRIELEARN_COURSE_INSTANCE_ID");
+		expect(ex.message).to.contain("PrairieTest");
 	});
 
 	describe("who gets synced", function () {
