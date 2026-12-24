@@ -58,6 +58,24 @@ describe("DatabaseController", () => {
 		expect(await indexNames(), "restored once the duplicates are gone").to.include("uniqueId");
 	});
 
+	it("Should return every watermark of one job kind, and only that kind.", async () => {
+		await dc.writeJobWatermark({ kind: "kind-a", key: "1", syncedAt: 1 });
+		await dc.writeJobWatermark({ kind: "kind-a", key: "2", syncedAt: 2 });
+		await dc.writeJobWatermark({ kind: "kind-b", key: "1", syncedAt: 3 });
+
+		const marks = await dc.getJobWatermarks("kind-a");
+		expect(marks.map((mark) => mark.key).sort()).to.deep.equal(["1", "2"]);
+		expect(marks.every((mark) => mark.kind === "kind-a")).to.equal(true);
+		expect(await dc.getJobWatermarks("kind-c")).to.deep.equal([]);
+	});
+
+	it("Should index watermarks by the kind and key they are looked up and saved by.", async () => {
+		const coll = await dc.getCollection("jobWatermarks");
+		const index = (await coll.indexes()).find((i: any) => i.name === "kindKey");
+		expect(index, "the kindKey index must exist").to.not.be.undefined;
+		expect(index.key).to.deep.equal({ kind: 1, key: 1 });
+	});
+
 	function expectEmptyArray(records: any) {
 		expect(records).to.not.be.null;
 		expect(records).to.be.an("array");

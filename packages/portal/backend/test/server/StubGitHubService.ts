@@ -30,7 +30,7 @@ export class StubGitHubService {
 
 	public readonly accessToken = "stub-access-token";
 
-	public readonly requests: Array<{ method: string; url: string }> = [];
+	public readonly requests: Array<{ method: string; url: string; body: string }> = [];
 
 	private server: http.Server = null;
 	private realHost: string = null;
@@ -38,16 +38,18 @@ export class StubGitHubService {
 
 	public async start(): Promise<void> {
 		this.server = http.createServer((req, res) => {
-			// the body is never inspected here, but it still has to be consumed or "end" never fires
-			req.resume();
+			let body = "";
+			req.on("data", (chunk) => {
+				body += chunk;
+			});
 			req.on("end", () => {
-				this.requests.push({ method: req.method, url: req.url });
+				this.requests.push({ method: req.method, url: req.url, body });
 				Log.test("StubGitHubService - " + req.method + " " + req.url);
 
 				if (req.url.indexOf("/login/oauth/access_token") === 0) {
 					if (this.tokenExchangeSucceeds === false) {
-						// GitHub answers 200 with an error body for a bad code; client-oauth2 turns
-						// that into a rejection, which is the path Classy reports as a failed login
+						// GitHub answers 200 with an error body for a bad code, which Classy reports as a
+						// failed login
 						res.writeHead(200, { "Content-Type": "application/json" });
 						res.end(JSON.stringify({ error: "bad_verification_code", error_description: "The code is incorrect or expired." }));
 						return;

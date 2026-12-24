@@ -510,6 +510,17 @@ export class DatabaseController {
 	}
 
 	/**
+	 * Every watermark a job kind has written, for a job that checks many units of work in one run:
+	 * one read here replaces a getJobWatermark per unit.
+	 *
+	 * @param kind which job the watermarks belong to
+	 * @returns {Promise<T[]>} the caller's kind-specific watermark type
+	 */
+	public async getJobWatermarks<T extends JobWatermark>(kind: string): Promise<T[]> {
+		return (await this.readRecords(this.JOBWATERMARKCOLL, QueryKind.FAST, false, { kind: kind })) as T[];
+	}
+
+	/**
 	 * Upsert on (kind, key). The extra fields a job kind carries are stored verbatim; this does not
 	 * interpret them.
 	 *
@@ -1225,6 +1236,17 @@ export class DatabaseController {
 					repoId: 1,
 				},
 				{ name: "delivAndRepoIds" }
+			);
+
+			// watermarks are looked up and saved by <kind, key>; a job writes one per unit of work,
+			// so without this every one of those is a scan of everything the job has ever recorded
+			coll = await this.getCollection(this.JOBWATERMARKCOLL);
+			await coll.createIndex(
+				{
+					kind: 1,
+					key: 1,
+				},
+				{ name: "kindKey" }
 			);
 
 			// Make sure required Team objects exist.

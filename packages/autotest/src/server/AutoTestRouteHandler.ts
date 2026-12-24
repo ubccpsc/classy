@@ -216,7 +216,7 @@ export default class AutoTestRouteHandler {
 	 *
 	 * This is all the admin UI ever asks for (AdminDeliverablesTab builds "grader" + ":" + label),
 	 * and all that deliverables can select. The daemon is the host's own, though, and a build can
-	 * be tagged anything: "mongo:5.0.14" would replace the image compose starts next.
+	 * be tagged anything: "mongo:8.0.40" would replace the image compose starts next.
 	 */
 	private static readonly GRADER_TAG = /^grader(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$/;
 

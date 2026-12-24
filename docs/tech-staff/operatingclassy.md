@@ -55,12 +55,12 @@ docker compose up -d <service>
 
 If you want to run the db for testing, execute:
 ```bash
-docker run -p 27017:27017 mongo
+docker run -p 27017:27017 mongo:8.0.40
 ```
 
 If you want to run the db for development with persistent data, execute:
 ```bash
-docker run -p 27017:27017 -v /var/opt/classy/db:/data/db mongo
+docker run -p 27017:27017 -v /var/opt/classy/db:/data/db mongo:8.0.40
 ```
 
 ## Stopping Classy

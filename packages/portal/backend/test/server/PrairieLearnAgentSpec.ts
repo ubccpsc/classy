@@ -20,6 +20,8 @@ import {
 import { Person, PersonKind } from "@backend/Types";
 
 import * as fs from "fs";
+import * as http from "http";
+import { AddressInfo } from "net";
 
 /**
  * Tests for the PrairieLearn grade connector.
@@ -133,6 +135,32 @@ describe("PrairieLearnAgent", function () {
 		// a blank value in .env must not look configured; the message has to name the real fix
 		expect(ex).to.not.be.null;
 		expect(ex.message).to.contain("not configured");
+	});
+
+	/**
+	 * PrairieLearn answers 403 for a wrong course instance, and also for a correct one while the
+	 * token's owner has a PrairieTest session open: it locks that account out of everything else.
+	 * The second cause has nothing to do with .env, so the message has to name it.
+	 */
+	it("Should say what to check when PrairieLearn denies access.", async function () {
+		const server = http.createServer((_req, res) => res.writeHead(403).end());
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const saved = Config.getInstance().getProp(ConfigKey.prairieLearnUrl);
+		Config.getInstance().setProp(ConfigKey.prairieLearnUrl, "http://127.0.0.1:" + (server.address() as AddressInfo).port);
+
+		let ex = null;
+		try {
+			await new PrairieLearnAgent().sync(TestHarness.ADMIN1.id);
+		} catch (err) {
+			ex = err;
+		} finally {
+			Config.getInstance().setProp(ConfigKey.prairieLearnUrl, saved);
+			server.close();
+		}
+		expect(ex).to.not.be.null;
+		expect(ex.message).to.contain("403");
+		expect(ex.message).to.contain("PRAIRIELEARN_COURSE_INSTANCE_ID");
+		expect(ex.message).to.contain("PrairieTest");
 	});
 
 	describe("who gets synced", function () {
@@ -633,6 +661,32 @@ describe("PrairieLearnAgent", function () {
 		expect(totalCalls).to.equal(firstCalls);
 		expect(second.instancesSkipped).to.equal(1);
 		expect(second.instancesSynced).to.equal(0);
+	});
+
+	/**
+	 * Every sync asks, for every instance PrairieLearn lists, whether it has been synced before. Asked
+	 * of the database one instance at a time, the time a sync takes grows with the square of the
+	 * term's activity; the watermarks are few and small, so one read answers for all of them.
+	 */
+	it("Should read its watermarks once per sync, however many instances there are.", async function () {
+		const instances = ["90001", "90002", "90003"].map((id) => instance({ assessment_instance_id: id }));
+		const agent = new PrairieLearnAgent(fetcherFor(instances, []));
+		await agent.sync(TestHarness.ADMIN1.id);
+
+		let reads = 0;
+		const real = dc.getCollection;
+		dc.getCollection = async function (name: string, ...rest: any[]) {
+			reads += name === "jobWatermarks" ? 1 : 0;
+			return real.call(dc, name, ...rest);
+		};
+		let second;
+		try {
+			second = await agent.sync(TestHarness.ADMIN1.id);
+		} finally {
+			dc.getCollection = real;
+		}
+		expect(second.instancesSkipped, "setup: every instance was recognized as unchanged").to.equal(3);
+		expect(reads).to.equal(1);
 	});
 
 	describe("reinterpret", function () {

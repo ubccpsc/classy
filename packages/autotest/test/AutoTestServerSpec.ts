@@ -389,9 +389,9 @@ describe("AutoTest AutoTestServer", function () {
 		});
 
 		it("Should only build images named grader.", async function () {
-			// the daemon is the host's: a build tagged mongo:5.0.14 would replace what compose runs next
+			// the daemon is the host's: a build tagged mongo:8.0.40 would replace what compose runs next
 			for (const tag of [
-				"mongo:5.0.14",
+				"mongo:8.0.40",
 				"portal",
 				"classy-autotest:latest",
 				"grader/x",

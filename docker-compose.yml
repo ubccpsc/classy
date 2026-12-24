@@ -47,7 +47,7 @@ services:
         # loopback only: reachable from the host (e.g., through an SSH tunnel), not from the network
         ports:
             - "127.0.0.1:27017:27017"
-        image: mongo:5.0.14
+        image: mongo:8.0.40
         restart: always
         user: "${UID}"
         volumes:
