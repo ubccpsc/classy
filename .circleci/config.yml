@@ -357,18 +357,18 @@ jobs:
             sudo rm -rf ${TEST_LOGS}
           when: always
 workflows:
+  # The schedule's name alone tells the nightly run from a push: it is empty unless a schedule
+  # started the pipeline. (pipeline.trigger_source, which used to be checked too, is retired.)
   ci_tests:
     when:
       not:
-        equal: [ scheduled_pipeline, << pipeline.trigger_source >> ]
+        equal: [ nightly_build, << pipeline.schedule.name >> ]
     jobs:
       - build_and_test
       - build_only
   nightly:
     when:
-      and:
-        - equal: [ scheduled_pipeline, << pipeline.trigger_source >> ]
-        - equal: [ nightly_build, << pipeline.schedule.name >> ]
+      equal: [ nightly_build, << pipeline.schedule.name >> ]
     jobs:
       - build_and_test
       - build_only
