@@ -358,7 +358,7 @@ jobs:
           when: always
 workflows:
   # The schedule's name alone tells the nightly run from a push: it is empty unless a schedule
-  # started the pipeline. (pipeline.trigger_source, which used to be checked too, is retired.)
+  # started the pipeline.
   ci_tests:
     when:
       not:
